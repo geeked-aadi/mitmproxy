@@ -1,0 +1,12 @@
+# Default allowlisted LLM hosts and site mappings for the edge proxy.
+# If the monorepo root config/ directory defines allowlist.yaml or proxy.yaml,
+# proxy/config.py prefers that file unless overridden via PROXY_ALLOWLIST_PATH.
+
+hosts:
+  api.openai.com: api
+  api.anthropic.com: api
+  generativelanguage.googleapis.com: api
+  chatgpt.com: chatgpt
+  chat.openai.com: chatgpt
+  claude.ai: claude
+  gemini.google.com: gemini
