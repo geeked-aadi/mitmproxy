@@ -199,12 +199,36 @@ def _write_har(path: Path, flows: list[http.HTTPFlow]) -> None:
     path.write_text(json.dumps(har, indent=2), encoding="utf-8")
 
 
+def build_claude_flows() -> list[http.HTTPFlow]:
+    """Construct Claude web UI upload and completion SSE flows."""
+    cl_upload = make_multipart_flow(
+        "https://claude.ai/api/organizations/org-111/upload",
+        parts=[
+            ("file", "spec.pdf", "application/pdf", b"%PDF-1.4\n%claude-fixture\n%%EOF\n"),
+        ],
+    )
+    _attach_json_response(cl_upload, {"file_uuid": "file-claude-555"})
+
+    cl_conv = make_json_flow(
+        "https://claude.ai/api/organizations/org-111/chat_conversations/conv-222/completion",
+        {
+            "prompt": "Review spec.pdf",
+            "parent_message_uuid": "00000000-0000-0000-0000-000000000000",
+            "model": "claude-3-5-sonnet-latest",
+            "files": ["file-claude-555"],
+            "attachments": [],
+        },
+    )
+    return [cl_upload, cl_conv]
+
+
 def write_all_fixtures(out_dir: Path = FIXTURES_DIR, include_sites: set[str] | None = None) -> dict[str, Any]:
     """Generate .mitm, .har, and manifest.json fixtures in out_dir."""
     out_dir.mkdir(parents=True, exist_ok=True)
     builders: dict[str, list[http.HTTPFlow]] = {
         "api": build_api_flows(),
         "chatgpt": build_chatgpt_flows(),
+        "claude": build_claude_flows(),
     }
 
     manifest_entries: dict[str, Any] = {}

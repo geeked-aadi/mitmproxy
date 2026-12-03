@@ -16,6 +16,14 @@
       "captured_live": false,
       "origin": "constructed_from_documented_format",
       "note": "Constructed from documented API/web-UI formats because live capture requires authenticated browser sessions unavailable in this environment."
+    },
+    "claude": {
+      "mitm_file": "claude.mitm",
+      "har_file": "claude.har",
+      "flow_count": 2,
+      "captured_live": false,
+      "origin": "constructed_from_documented_format",
+      "note": "Constructed from documented API/web-UI formats because live capture requires authenticated browser sessions unavailable in this environment."
     }
   }
 }
