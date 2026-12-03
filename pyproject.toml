@@ -1,0 +1,13 @@
+[project]
+name = "prompt-injection-gateway"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi", "uvicorn", "python-multipart", "pydantic", "PyYAML", "httpx",
+  "pypdf", "pdfplumber", "PyMuPDF", "python-docx", "pytesseract", "onnxruntime",
+  "sentence-transformers"
+]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+pythonpath = ["."]

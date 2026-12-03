@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node
+node_modules/
+dist/
+.vite/
+
+# Secrets and local runtime state
+.env
+.env.local
+.env.*.local
+admin/panel/.env
+admin/panel/.env.local
+*.pem
+*.key
+
+# Local data: the audit log is the source of truth on a deployment, but the
+# generated demo data and sync checkpoints do not belong in git.
+data/audit/*.jsonl
+data/sync/
+data/eval/
+data/.tmp/
+
+# Build artefacts
+*.log
