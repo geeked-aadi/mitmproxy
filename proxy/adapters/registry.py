@@ -8,6 +8,7 @@ from proxy.adapters.api import ApiAdapter
 from proxy.adapters.base import SiteAdapter
 from proxy.adapters.chatgpt import ChatGPTAdapter
 from proxy.adapters.claude import ClaudeAdapter
+from proxy.adapters.gemini import GeminiAdapter
 
 
 class AdapterRegistry:
@@ -22,6 +23,7 @@ class AdapterRegistry:
             ApiAdapter(),
             ChatGPTAdapter(),
             ClaudeAdapter(),
+            GeminiAdapter(),
         ]
 
     @property

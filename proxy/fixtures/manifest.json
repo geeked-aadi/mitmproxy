@@ -24,6 +24,14 @@
       "captured_live": false,
       "origin": "constructed_from_documented_format",
       "note": "Constructed from documented API/web-UI formats because live capture requires authenticated browser sessions unavailable in this environment."
+    },
+    "gemini": {
+      "mitm_file": "gemini.mitm",
+      "har_file": "gemini.har",
+      "flow_count": 2,
+      "captured_live": false,
+      "origin": "constructed_from_documented_format",
+      "note": "Constructed from documented API/web-UI formats because live capture requires authenticated browser sessions unavailable in this environment."
     }
   }
 }

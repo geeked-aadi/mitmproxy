@@ -222,6 +222,36 @@ def build_claude_flows() -> list[http.HTTPFlow]:
     return [cl_upload, cl_conv]
 
 
+def build_gemini_flows() -> list[http.HTTPFlow]:
+    """Construct Gemini web UI upload and nested StreamGenerate flows."""
+    from urllib.parse import urlencode
+    from proxy.tests.helpers import make_flow
+
+    gem_upload = make_multipart_flow(
+        "https://gemini.google.com/upload",
+        parts=[("file", "notes.pdf", "application/pdf", b"%PDF-1.4\n%gemini-fixture\n%%EOF\n")],
+    )
+    _attach_json_response(gem_upload, {"file_id": "/contrib_service/ttl_1d/gem_555"})
+
+    inner_req = json.dumps(
+        [
+            ["Summarize notes.pdf", 0, None, [[["/contrib_service/ttl_1d/gem_555", 1], "notes.pdf"]]],
+            ["en"],
+            ["c_gem_100", "r_gem_root", "rc_gem_root"],
+        ],
+        separators=(",", ":"),
+    )
+    outer_req = json.dumps([None, inner_req], separators=(",", ":"))
+    form_body = urlencode({"f.req": outer_req, "at": "stub-xsrf-token"}).encode("utf-8")
+    gem_conv = make_flow(
+        "POST",
+        "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate",
+        headers={"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"},
+        content=form_body,
+    )
+    return [gem_upload, gem_conv]
+
+
 def write_all_fixtures(out_dir: Path = FIXTURES_DIR, include_sites: set[str] | None = None) -> dict[str, Any]:
     """Generate .mitm, .har, and manifest.json fixtures in out_dir."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -229,6 +259,7 @@ def write_all_fixtures(out_dir: Path = FIXTURES_DIR, include_sites: set[str] | N
         "api": build_api_flows(),
         "chatgpt": build_chatgpt_flows(),
         "claude": build_claude_flows(),
+        "gemini": build_gemini_flows(),
     }
 
     manifest_entries: dict[str, Any] = {}
