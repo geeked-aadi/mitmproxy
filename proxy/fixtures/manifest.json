@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "fixtures": {
+    "api": {
+      "mitm_file": "api.mitm",
+      "har_file": "api.har",
+      "flow_count": 5,
+      "captured_live": false,
+      "origin": "constructed_from_documented_format",
+      "note": "Constructed from documented API/web-UI formats because live capture requires authenticated browser sessions unavailable in this environment."
+    },
+    "chatgpt": {
+      "mitm_file": "chatgpt.mitm",
+      "har_file": "chatgpt.har",
+      "flow_count": 2,
+      "captured_live": false,
+      "origin": "constructed_from_documented_format",
+      "note": "Constructed from documented API/web-UI formats because live capture requires authenticated browser sessions unavailable in this environment."
+    }
+  }
+}

@@ -6,6 +6,7 @@ from mitmproxy import http
 
 from proxy.adapters.api import ApiAdapter
 from proxy.adapters.base import SiteAdapter
+from proxy.adapters.chatgpt import ChatGPTAdapter
 
 
 class AdapterRegistry:
@@ -18,6 +19,7 @@ class AdapterRegistry:
     def _default_adapters() -> list[SiteAdapter]:
         return [
             ApiAdapter(),
+            ChatGPTAdapter(),
         ]
 
     @property
