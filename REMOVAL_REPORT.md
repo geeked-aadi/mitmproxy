@@ -233,7 +233,7 @@ No runtime imports or behavior/configuration keys required removal. Documentatio
 
 ### Dependencies
 
-- Added `requirements-server.txt` with 24 pinned direct dependencies imported by the gateway, addon/adapters, admin/sync, evaluation harness, or test suite. Pins came from the selected Python environment after the baseline checks. Optional runtime paths are represented (`psycopg`, `websockets`, `zstandard`, OCR/image and dataset libraries); `reportlab` is included for evaluation/test PDF generation.
+- Added `requirements-server.txt` with 24 pinned packages required by runtime imports, gateway/proxy launch, model download, evaluation, or tests. Pins came from the selected Python environment after the baseline checks. Optional runtime paths are represented (`psycopg`, `websockets`, `zstandard`, OCR/image and dataset libraries); `reportlab` is included for evaluation/test PDF generation, and `huggingface_hub` provides the documented model-download CLI.
 - No dependency was removed from `pyproject.toml`, `proxy/pyproject.toml`, or `admin/panel/package.json`: graph/source checks showed the declared runtime and frontend packages are used, while this copy contains no prior `requirements*.txt` file. Therefore there was no old requirements file to rename to `requirements.pre-cleanup.txt`. Dependencies removed: none.
 - No package was uninstalled. The analysis environment was supplemented with missing packages to enable the full baseline suite; this did not alter a dependency manifest.
 
