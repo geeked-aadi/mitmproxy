@@ -15,6 +15,7 @@ are idempotent, 0001 uses IF NOT EXISTS.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -61,10 +62,19 @@ def apply_migrations(dsn: str, directory: Path | None = None) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from shared.env import load_env
+
+    load_env()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dsn", required=True, help="PostgreSQL DSN")
+    parser.add_argument(
+        "--dsn",
+        default=os.environ.get("SUPABASE_DB_URL", ""),
+        help="PostgreSQL DSN (defaults to SUPABASE_DB_URL)",
+    )
     parser.add_argument("--dir", type=Path, default=None, help="override migrations directory")
     args = parser.parse_args(argv)
+    if not args.dsn:
+        parser.error("one of --dsn or SUPABASE_DB_URL is required")
     try:
         applied = apply_migrations(args.dsn, args.dir)
     except Exception as exc:  # noqa: BLE001 - CLI boundary

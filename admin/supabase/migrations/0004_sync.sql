@@ -24,6 +24,7 @@ create index if not exists activity_credits_ip_idx on public.activity_credits (i
 create or replace function public.sync_activity(p_items jsonb)
 returns jsonb
 language plpgsql
+set search_path = ''
 as $$
 declare
     inserted_count integer := 0;

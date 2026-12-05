@@ -66,7 +66,8 @@ create policy admin_all on public.app_settings for all to authenticated
 grant select, insert, update, delete on public.app_settings to authenticated;
 
 -- Convenience views keep the panel queries small and consistent.
-create or replace view public.v_recent_requests as
+create or replace view public.v_recent_requests
+with (security_invoker = true) as
 select
     r.request_id, r.ts, r.client_ip, r."user", r.host, r.site, r.kind, r.file,
     r.mode, r.score, r.trust, r.tier0, r.tier1, r.tier2, r.signals,
@@ -78,10 +79,12 @@ order by r.ts desc;
 
 comment on view public.v_recent_requests is 'Panel list view: everything except the excerpt and synthetic text.';
 
-create or replace view public.v_online_users as
+create or replace view public.v_online_users
+with (security_invoker = true) as
 select a.ip, a."user", a.last_seen, a.last_host, a.last_site, a.last_verdict, a.request_count
 from public.user_activity a;
 
+revoke all on public.v_recent_requests, public.v_online_users from anon;
 grant select on public.v_recent_requests, public.v_online_users to authenticated;
 
 commit;

@@ -1,6 +1,6 @@
 /** Formatting and export helpers shared by the panel views. */
 
-import type { RequestRow, Signal, Verdict } from "../types";
+import type { Action, RequestRow, Signal, Verdict } from "../types";
 
 export function formatTs(ts: string): string {
   const date = new Date(ts);
@@ -50,6 +50,66 @@ export function signalSummary(signals: Signal[]): string {
 
 export function verdictText(verdict: Verdict): string {
   return verdict === "BLOCK" ? "Blocked" : verdict === "FLAG" ? "Flagged" : "Allowed";
+}
+
+export function actionLabel(action: Action): string {
+  switch (action) {
+    case "forward":
+      return "Forwarded";
+    case "warn_forward":
+      return "Warn & Forward";
+    case "synthetic_reply":
+      return "Synthetic Reply";
+    case "403":
+      return "403 Blocked";
+  }
+}
+
+/**
+ * Filter out incomplete, chunked, or unscanned telemetry/parse-error rows so
+ * the admin panel displays only complete, meaningful requests.
+ */
+export function isCompleteRequest(row: RequestRow): boolean {
+  const reasonLower = (row.reason || "").trim().toLowerCase();
+  if (row.verdict === "ALLOW" && reasonLower.startsWith("unscanned:")) {
+    return false;
+  }
+  if (reasonLower.includes("upload_reservations") || reasonLower.includes("comp=block")) {
+    return false;
+  }
+  if (reasonLower.startsWith("unscanned: adapter returned no scannable items")) {
+    return false;
+  }
+  if (
+    row.verdict === "ALLOW" &&
+    row.kind === "prompt" &&
+    !row.tier0?.hit &&
+    row.tier1 == null &&
+    row.tier2 == null &&
+    !reasonLower.startsWith("user_blocked")
+  ) {
+    return false;
+  }
+  if (row.verdict === "ALLOW" && row.kind === "file" && !row.file) {
+    return false;
+  }
+  return true;
+}
+
+export function matchesClassifierFilter(
+  row: RequestRow,
+  mode: "hide_zero" | "nonzero" | "all",
+): boolean {
+  if (mode === "all") return true;
+  const t1 = row.tier1 ?? 0;
+  const t2 = row.tier2 ?? 0;
+  const hasClassifierScore = t1 > 0 || t2 > 0;
+  if (mode === "nonzero") return hasClassifierScore;
+  // "hide_zero": filter out clean ALLOW requests whose classifier score is 0.00
+  if (row.verdict === "ALLOW" && !row.tier0?.hit && !hasClassifierScore) {
+    return false;
+  }
+  return true;
 }
 
 /** Columns exported to CSV/JSONL. Content fields are included only for flagged rows. */

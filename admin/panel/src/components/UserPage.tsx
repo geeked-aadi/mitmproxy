@@ -21,11 +21,12 @@ interface Props {
   session: AdminSession;
   onClose: () => void;
   onSelectRequest: (row: RequestRow) => void;
+  onBlockChanged?: (ip: string, row: BlockedRow | null) => void;
 }
 
 const HISTORY_LIMIT = 100;
 
-export function UserPage({ ip, session, onClose, onSelectRequest }: Props) {
+export function UserPage({ ip, session, onClose, onSelectRequest, onBlockChanged }: Props) {
   const [name, setName] = useState<string | null>(null);
   const [notes, setNotes] = useState("");
   const [savedNotes, setSavedNotes] = useState("");
@@ -78,9 +79,10 @@ export function UserPage({ ip, session, onClose, onSelectRequest }: Props) {
       if (blocked) {
         await unblockUser(session, ip, name, "unblocked from user page");
         setBlocked(null);
+        onBlockChanged?.(ip, null);
       } else {
         await blockUser(session, ip, name, blockReason, "");
-        setBlocked({
+        const nextRow: BlockedRow = {
           ip,
           user: name,
           reason: blockReason,
@@ -90,7 +92,9 @@ export function UserPage({ ip, session, onClose, onSelectRequest }: Props) {
           unblocked_by: null,
           unblocked_at: null,
           notes: "",
-        });
+        };
+        setBlocked(nextRow);
+        onBlockChanged?.(ip, nextRow);
       }
     } catch (exc) {
       setError(exc instanceof Error ? exc.message : String(exc));
@@ -150,8 +154,8 @@ export function UserPage({ ip, session, onClose, onSelectRequest }: Props) {
           {blocked ? "Unblock this IP" : "Block this IP"}
         </button>
         <p className="muted small">
-          The proxy refreshes its block list from Supabase on an interval, so an existing page may keep working for up
-          to one poll interval.
+          Blocked users receive a structured synthetic block reply on prompt requests instead of reaching AI providers
+          (applied immediately via Realtime or within one poll interval).
         </p>
       </section>
 
@@ -188,8 +192,9 @@ export function UserPage({ ip, session, onClose, onSelectRequest }: Props) {
           <ul className="plain">
             {credit.map((event) => (
               <li key={event.id}>
-                {formatTs(event.ts)} · <strong>+{event.delta}</strong> → {event.total_after} · {event.severity} ·{" "}
-                <span className="muted">{event.reason}</span>
+                {formatTs(event.ts)} ·{" "}
+                <strong>{event.delta >= 0 ? `+${event.delta}` : event.delta}</strong> → {event.total_after} ·{" "}
+                {event.severity} · <span className="muted">{event.reason}</span>
               </li>
             ))}
           </ul>

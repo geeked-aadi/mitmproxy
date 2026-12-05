@@ -23,6 +23,7 @@ SourceName = Literal[
     "poisoned-file",
     "benign-file",
     "benign-code",
+    "benign-short",
 ]
 
 Kind = Literal["prompt", "file"]

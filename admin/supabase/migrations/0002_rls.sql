@@ -32,7 +32,9 @@ $$;
 grant usage on schema public to anon, authenticated, service_role;
 
 create or replace function public.jwt_claims() returns jsonb
-language sql stable as $$
+language sql stable
+set search_path = ''
+as $$
     select coalesce(
         nullif(current_setting('request.jwt.claims', true), '')::jsonb,
         '{}'::jsonb
@@ -42,12 +44,16 @@ $$;
 comment on function public.jwt_claims() is 'Parsed JWT claims for the current request; {} when unauthenticated.';
 
 create or replace function public.current_actor_id() returns uuid
-language sql stable as $$
+language sql stable
+set search_path = ''
+as $$
     select nullif(public.jwt_claims() ->> 'sub', '')::uuid;
 $$;
 
 create or replace function public.is_admin() returns boolean
-language sql stable as $$
+language sql stable
+set search_path = ''
+as $$
     select coalesce(
         (public.jwt_claims() -> 'app_metadata' ->> 'role') = 'admin'
         or (public.jwt_claims() ->> 'role') = 'service_role',

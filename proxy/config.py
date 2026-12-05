@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,10 +20,19 @@ _DEFAULT_HOST_SITES: dict[str, SiteName] = {
     "api.openai.com": "api",
     "api.anthropic.com": "api",
     "generativelanguage.googleapis.com": "api",
+    "api.deepseek.com": "api",
+    "chat.deepseek.com": "api",
+    "api.moonshot.cn": "api",
+    "api.moonshot.ai": "api",
+    "kimi.moonshot.cn": "api",
+    "www.kimi.com": "api",
+    "kimi.com": "api",
     "chatgpt.com": "chatgpt",
     "chat.openai.com": "chatgpt",
     "claude.ai": "claude",
     "gemini.google.com": "gemini",
+    "content-push.sandbox.google.com": "gemini",
+    "push.clients6.google.com": "gemini",
 }
 
 
@@ -35,7 +45,7 @@ def infer_site_for_host(host: str) -> SiteName:
         return "chatgpt"
     if "claude" in h:
         return "claude"
-    if "gemini.google.com" in h:
+    if "gemini.google.com" in h or "content-push.sandbox.google.com" in h or "push.clients6.google.com" in h:
         return "gemini"
     return "api"
 
@@ -112,8 +122,19 @@ class ProxyConfig:
     supabase_key: str = ""
 
     @classmethod
-    def from_env(cls, allowlist_path: Path | None = None) -> ProxyConfig:
-        """Load proxy configuration from environment variables and YAML config files."""
+    def from_env(
+        cls,
+        allowlist_path: Path | None = None,
+        *,
+        env_path: Path | None = None,
+    ) -> ProxyConfig:
+        """Load proxy configuration from root `.env`, process environment, and YAML config files."""
+        if str(_REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(_REPO_ROOT))
+        from shared.env import load_env
+
+        load_env(env_path)
+
         policy_uploads = os.environ.get("PROXY_FAIL_POLICY_UPLOADS", "closed").lower()
         policy_prompts = os.environ.get("PROXY_FAIL_POLICY_PROMPTS", "open").lower()
         users_yaml_env = os.environ.get("USERS_YAML_PATH")

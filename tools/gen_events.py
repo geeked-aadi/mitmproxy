@@ -45,7 +45,7 @@ DEFAULT_OUT = REPO_ROOT / "data" / "audit" / "events.jsonl"
 DEFAULT_SPOOL = REPO_ROOT / "data" / "audit" / "spool.jsonl"
 DEFAULT_USERS_YAML = REPO_ROOT / "config" / "users.yaml"
 
-FLAGGED_TEXT = "This request is flagged ({reason}) and is not being forwarded further."
+FLAGGED_TEXT = "This request was blocked by our gateway because {reason}."
 
 SITES: tuple[tuple[str, str], ...] = (
     ("chatgpt.com", "chatgpt"),

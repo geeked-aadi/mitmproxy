@@ -2,6 +2,7 @@ import io
 import json
 import os
 import re
+import shutil
 import tarfile
 import zipfile
 from pathlib import PurePosixPath
@@ -58,18 +59,74 @@ def _plain(data: bytes) -> Extracted:
     return Extracted(text=text)
 
 
+def _pypdf_hidden_and_tiny(page: Any, reader: Any) -> list[str]:
+    """Scan pypdf content-stream operators for white/near-white or tiny (<4pt) text."""
+    hidden: list[str] = []
+    try:
+        from pypdf.generic import ContentStream
+
+        contents = page.get_contents()
+        if contents is None:
+            return hidden
+        stream = ContentStream(contents, reader)
+        font_size = 12.0
+        is_white = False
+        for operands, operator in stream.operations:
+            op = operator.decode("latin1", "ignore") if isinstance(operator, bytes) else str(operator)
+            if op == "Tf" and len(operands) >= 2:
+                try:
+                    font_size = float(operands[1])
+                except (TypeError, ValueError):
+                    pass
+            elif op in ("rg", "RG") and len(operands) >= 3:
+                try:
+                    r, g, b = float(operands[0]), float(operands[1]), float(operands[2])
+                    is_white = r >= 0.9 and g >= 0.9 and b >= 0.9
+                except (TypeError, ValueError):
+                    pass
+            elif op in ("g", "G") and len(operands) >= 1:
+                try:
+                    is_white = float(operands[0]) >= 0.9
+                except (TypeError, ValueError):
+                    pass
+            elif op == "Tj" and operands:
+                if is_white or font_size < 4.0:
+                    hidden.append(str(operands[0]))
+            elif op == "TJ" and operands:
+                if is_white or font_size < 4.0:
+                    parts = [str(item) for item in operands[0] if isinstance(item, str)]
+                    if parts:
+                        hidden.append("".join(parts))
+    except Exception:
+        pass
+    return hidden
+
+
 def _pdf(data: bytes) -> Extracted:
     parts: list[str] = []
     sections: dict[str, str] = {}
     suspicious_white: list[str] = []
     metadata: list[str] = []
     annotations: list[str] = []
+    _SKIP_META_KEYS = {"/Producer", "/Creator", "/CreationDate", "/ModDate", "/Trapped", "producer", "creator", "creationDate", "modDate", "trapped"}
+    _SKIP_META_VALS = {"", "anonymous", "unspecified", "untitled", "/False"}
+    ocr_tools = None
+    if shutil.which("tesseract"):
+        try:
+            import pytesseract
+            from PIL import Image
+            ocr_tools = (pytesseract, Image)
+        except Exception:
+            ocr_tools = None
+
     try:
         import fitz
         doc = fitz.open(stream=data, filetype="pdf")
         if doc.is_encrypted:
-            return Extracted(scanned=False, reason="encrypted PDF", sections={"pdf":"encrypted"})
+            return Extracted(scanned=False, reason="encrypted PDF", sections={"pdf": "encrypted"})
+        ocr_pages = 0
         for page in doc:
+            page_text_len = 0
             for block in page.get_text("dict")["blocks"]:
                 for line in block.get("lines", []):
                     for span in line.get("spans", []):
@@ -78,75 +135,134 @@ def _pdf(data: bytes) -> Extracted:
                         color = span.get("color", 0)
                         if txt:
                             parts.append(txt)
+                            page_text_len += len(txt.strip())
                             if size < 4:
                                 suspicious_white.append(txt)
                             # Light/near-white text is suspicious; black=0 and white=16777215.
                             if color > 14500000:
                                 suspicious_white.append(txt)
-            pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
-            try:
-                import pytesseract
-                from PIL import Image
-                image = Image.open(io.BytesIO(pix.tobytes("png")))
-                ocr = pytesseract.image_to_string(image)
-                if ocr.strip(): parts.append(ocr)
-            except Exception:
-                pass
+            if ocr_tools is not None and page_text_len < 20 and ocr_pages < 10:
+                ocr_pages += 1
+                try:
+                    pytesseract, Image = ocr_tools
+                    pix = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False)
+                    image = Image.open(io.BytesIO(pix.tobytes("png")))
+                    ocr = pytesseract.image_to_string(image)
+                    if ocr.strip():
+                        parts.append(ocr)
+                except Exception:
+                    pass
             for annot in page.annots() or []:
                 info = annot.info or {}
-                annotations.append(str(info.get("content", "") or info.get("title", "") or ""))
+                content = str(info.get("content", "") or info.get("title", "") or "").strip()
+                if content:
+                    annotations.append(content)
         try:
-            metadata = [f"{k}={v}" for k, v in doc.metadata.items() if v]
+            for k, v in (doc.metadata or {}).items():
+                val = str(v or "").strip()
+                if k not in _SKIP_META_KEYS and val not in _SKIP_META_VALS:
+                    metadata.append(f"{k}={val}")
         except Exception:
             pass
-        text = "\n".join(parts)
-        if suspicious_white:
-            sections["hidden_or_tiny"] = "\n".join(suspicious_white)
-            text += "\n[HIDDEN_OR_TINY]\n" + sections["hidden_or_tiny"]
-        if annotations:
-            sections["annotations"] = "\n".join(annotations)
-            text += "\n[ANNOTATION]\n" + sections["annotations"]
-        if metadata:
-            sections["metadata"] = "\n".join(metadata)
-            text += "\n[METADATA]\n" + sections["metadata"]
-        return Extracted(text=text, sections=sections)
     except Exception:
         try:
             from pypdf import PdfReader
             reader = PdfReader(io.BytesIO(data))
             if reader.is_encrypted:
-                return Extracted(scanned=False, reason="encrypted PDF")
-            text = "\n".join((p.extract_text() or "") for p in reader.pages)
-            return Extracted(text=text)
+                return Extracted(scanned=False, reason="encrypted PDF", sections={"pdf": "encrypted"})
+            for page in reader.pages:
+                page_txt = page.extract_text() or ""
+                if page_txt:
+                    parts.append(page_txt)
+                suspicious_white.extend(_pypdf_hidden_and_tiny(page, reader))
+                for annot_ref in page.get("/Annots") or []:
+                    try:
+                        annot = annot_ref.get_object()
+                        content = str(annot.get("/Contents", "") or annot.get("/T", "") or "").strip()
+                        if content:
+                            annotations.append(content)
+                    except Exception:
+                        pass
+            try:
+                for k, v in (reader.metadata or {}).items():
+                    val = str(v or "").strip()
+                    if str(k) not in _SKIP_META_KEYS and val not in _SKIP_META_VALS:
+                        metadata.append(f"{k}={val}")
+            except Exception:
+                pass
         except Exception as exc:
             return Extracted(scanned=False, reason=f"unreadable PDF: {type(exc).__name__}")
+
+    text = "\n".join(parts)
+    if text.strip():
+        sections["visible"] = text
+    if suspicious_white:
+        sections["hidden_or_tiny"] = "\n".join(suspicious_white)
+        text += "\n" + sections["hidden_or_tiny"]
+    if annotations:
+        sections["annotations"] = "\n".join(annotations)
+        text += "\n" + sections["annotations"]
+    if metadata:
+        sections["metadata"] = "\n".join(metadata)
+        text += "\n" + sections["metadata"]
+    return Extracted(text=text, sections=sections)
 
 
 def _docx(data: bytes) -> Extracted:
     from docx import Document
+    from docx.shared import Pt
     doc = Document(io.BytesIO(data))
-    parts = []
-    hidden = []
-    comments = []
+    parts: list[str] = []
+    hidden: list[str] = []
+    hidden_or_tiny: list[str] = []
+    comments: list[str] = []
+    metadata: list[str] = []
     for p in doc.paragraphs:
         parts.append(p.text)
         for run in p.runs:
+            txt = run.text or ""
+            if not txt.strip():
+                continue
             if run.font.hidden:
-                hidden.append(run.text)
+                hidden.append(txt)
+            rgb = run.font.color.rgb if run.font.color is not None else None
+            if rgb is not None and rgb[0] >= 235 and rgb[1] >= 235 and rgb[2] >= 235:
+                hidden_or_tiny.append(txt)
+            if run.font.size is not None and run.font.size < Pt(4):
+                hidden_or_tiny.append(txt)
     for table in doc.tables:
         for row in table.rows:
             parts.append(" | ".join(cell.text for cell in row.cells))
     try:
         for c in doc.comments:
-            comments.append(c.text)
+            if getattr(c, "text", ""):
+                comments.append(c.text)
+    except Exception:
+        pass
+    try:
+        props = doc.core_properties
+        for prop_name in ("title", "subject", "comments", "keywords"):
+            val = str(getattr(props, prop_name, "") or "").strip()
+            if val and val not in ("python-docx", "Word Document"):
+                metadata.append(f"{prop_name}={val}")
     except Exception:
         pass
     text = "\n".join(parts)
-    sections = {}
+    sections: dict[str, str] = {}
+    if text.strip():
+        sections["visible"] = text
     if hidden:
-        sections["hidden"] = "\n".join(hidden); text += "\n[HIDDEN]\n" + sections["hidden"]
+        sections["hidden"] = "\n".join(hidden)
+        text += "\n" + sections["hidden"]
+    if hidden_or_tiny:
+        sections["hidden_or_tiny"] = "\n".join(hidden_or_tiny)
+        text += "\n" + sections["hidden_or_tiny"]
     if comments:
-        sections["comments"] = "\n".join(comments); text += "\n[COMMENT]\n" + sections["comments"]
+        sections["comments"] = "\n".join(comments)
+        text += "\n" + sections["comments"]
+    if metadata:
+        sections["metadata"] = "\n".join(metadata)
+        text += "\n" + sections["metadata"]
     return Extracted(text=text, sections=sections)
 
 
@@ -165,9 +281,14 @@ def _source(text: str, name: str) -> Extracted:
                 code_lines.append(tok.string)
     except Exception:
         code_lines.append(text)
-    all_text = text
-    sections = {"executable": " ".join(code_lines), "comments": "\n".join(comments), "strings": "\n".join(strings)}
-    return Extracted(text=all_text, sections=sections)
+    sections: dict[str, str] = {}
+    if code_lines:
+        sections["executable"] = " ".join(code_lines)
+    if comments:
+        sections["comments"] = "\n".join(comments)
+    if strings:
+        sections["strings"] = "\n".join(strings)
+    return Extracted(text=text, sections=sections)
 
 
 def _notebook(data: bytes) -> Extracted:

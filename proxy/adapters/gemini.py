@@ -35,7 +35,13 @@ class GeminiAdapter(SiteAdapter):
     """Adapter for gemini.google.com nested RPC uploads and StreamGenerate conversations."""
 
     site: ClassVar[SiteName] = "gemini"
-    hosts: ClassVar[frozenset[str]] = frozenset({"gemini.google.com"})
+    hosts: ClassVar[frozenset[str]] = frozenset(
+        {
+            "gemini.google.com",
+            "content-push.sandbox.google.com",
+            "push.clients6.google.com",
+        }
+    )
 
     def match(self, flow: http.HTTPFlow) -> bool:
         host = flow.request.pretty_host.lower()
@@ -43,7 +49,11 @@ class GeminiAdapter(SiteAdapter):
             return False
         method = flow.request.method.upper()
         path = request_path(flow).lower()
-        if method in ("POST", "PUT") and "upload" in path:
+        if host in ("content-push.sandbox.google.com", "push.clients6.google.com"):
+            return method in ("POST", "PUT")
+        if method in ("POST", "PUT") and (
+            "upload" in path or bool(flow.request.headers.get("x-goog-upload-command"))
+        ):
             return True
         if method == "POST" and (
             "streamgenerate" in path or "batchexecute" in path or path == "/api/generate"
@@ -52,15 +62,26 @@ class GeminiAdapter(SiteAdapter):
         return False
 
     def is_upload(self, flow: http.HTTPFlow) -> bool:
-        return "upload" in request_path(flow).lower()
+        host = flow.request.pretty_host.lower()
+        path = request_path(flow).lower()
+        return (
+            "upload" in path
+            or host in ("content-push.sandbox.google.com", "push.clients6.google.com")
+            or bool(flow.request.headers.get("x-goog-upload-command"))
+        )
 
     def parse(self, flow: http.HTTPFlow) -> list[ParsedRequest]:
         host = flow.request.pretty_host.lower()
         if self.is_upload(flow):
             return self._parse_upload(flow, host)
-        return [self._parse_conversation(flow, host)]
+        item = self._parse_conversation(flow, host)
+        return [item] if item is not None else []
 
     def _parse_upload(self, flow: http.HTTPFlow, host: str) -> list[ParsedRequest]:
+        cmd = flow.request.headers.get("x-goog-upload-command", "").lower()
+        if cmd and "finalize" not in cmd:
+            return []
+
         body = decode_request_body(flow.request)
         ct = flow.request.headers.get("content-type", "")
         client_ip = get_client_ip(flow)
@@ -116,6 +137,8 @@ class GeminiAdapter(SiteAdapter):
                     raw_bytes=body,
                 )
             ]
+        if cmd:
+            return []
         raise ValueError("Empty Gemini upload body")
 
     @staticmethod
@@ -171,28 +194,61 @@ class GeminiAdapter(SiteAdapter):
                 ):
                     found.append(item[0][0])
                 elif isinstance(item, str) and (
-                    item.startswith("/contrib_service/") or item.startswith("file-")
+                    item.startswith("/contrib_service/")
+                    or item.startswith("file-")
+                    or item.startswith("https://lh3.googleusercontent.com/")
                 ):
                     found.append(item)
                 elif isinstance(item, list):
                     found.extend(GeminiAdapter._extract_nested_file_ids(item))
         return list(dict.fromkeys(found))
 
-    def _parse_conversation(self, flow: http.HTTPFlow, host: str) -> ParsedRequest:
+    @staticmethod
+    def _collect_contrib_refs(node: Any) -> list[str]:
+        found: list[str] = []
+        if isinstance(node, str):
+            if (
+                node.startswith("/contrib_service/")
+                or node.startswith("file-")
+                or node.startswith("https://lh3.googleusercontent.com/")
+            ):
+                found.append(node)
+        elif isinstance(node, list):
+            for item in node:
+                found.extend(GeminiAdapter._collect_contrib_refs(item))
+        elif isinstance(node, dict):
+            for val in node.values():
+                found.extend(GeminiAdapter._collect_contrib_refs(val))
+        return list(dict.fromkeys(found))
+
+    def _parse_conversation(self, flow: http.HTTPFlow, host: str) -> ParsedRequest | None:
         _, _, inner = self._decode_freq_inner(flow)
         if not isinstance(inner, list) or not inner:
-            raise ValueError("Gemini nested payload must be a non-empty list")
+            return None
 
+        path = request_path(flow).lower()
         prompt_text = ""
         file_ids: list[str] = []
         if isinstance(inner[0], list) and inner[0]:
             if isinstance(inner[0][0], str):
                 prompt_text = inner[0][0]
+            elif isinstance(inner[0][0], list):
+                prompt_text = "\n".join(x for x in inner[0][0] if isinstance(x, str))
             if len(inner[0]) > 3:
-                file_ids = self._extract_nested_file_ids(inner[0][3])
+                file_ids.extend(self._extract_nested_file_ids(inner[0][3]))
+            if len(inner[0]) > 1:
+                file_ids.extend(self._collect_contrib_refs(inner[0][1:]))
 
-        if not prompt_text and isinstance(inner[0], str):
+        for idx in range(1, len(inner)):
+            if idx != 2:
+                file_ids.extend(self._collect_contrib_refs(inner[idx]))
+        file_ids = list(dict.fromkeys(file_ids))
+
+        if not prompt_text and path == "/api/generate" and isinstance(inner[0], str):
             prompt_text = inner[0]
+
+        if not prompt_text.strip() and not file_ids:
+            return None
 
         conv_id: str | None = None
         parent_id: str | None = None
@@ -222,9 +278,18 @@ class GeminiAdapter(SiteAdapter):
         if ids:
             return ids
         body = decode_response_body(flow.response).decode("utf-8", errors="ignore").strip()
-        if body and not body.startswith("<"):
-            return [body.splitlines()[0].strip()]
-        return []
+        if not body or body.startswith("<"):
+            return []
+        cleaned = body[4:].lstrip() if body.startswith(")]}'") else body
+        try:
+            parsed = json.loads(cleaned)
+            refs = self._collect_contrib_refs(parsed)
+            if refs:
+                return refs
+        except ValueError:
+            pass
+        first_line = body.splitlines()[0].strip()
+        return [first_line] if first_line else []
 
     def rewrite_request(
         self,

@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fetchRecent, subscribeRealtime } from "../lib/api";
+import { isCompleteRequest, matchesClassifierFilter } from "../lib/format";
 import { POLL_FALLBACK_MS } from "../lib/supabase";
 import type { RequestFilters, RequestRow } from "../types";
 import { EMPTY_FILTERS } from "../types";
@@ -18,9 +19,12 @@ export interface FeedState {
 const MAX_ROWS = 1000;
 
 function matchesFilters(row: RequestRow, filters: RequestFilters): boolean {
+  if (!isCompleteRequest(row)) return false;
+  if (!matchesClassifierFilter(row, filters.classifier)) return false;
   if (filters.ip && !row.client_ip.toLowerCase().includes(filters.ip.toLowerCase())) return false;
   if (filters.user && !(row.user ?? "").toLowerCase().includes(filters.user.toLowerCase())) return false;
   if (filters.host && !row.host.toLowerCase().includes(filters.host.toLowerCase())) return false;
+  if (filters.kind && row.kind !== filters.kind) return false;
   if (filters.verdict && row.verdict !== filters.verdict) return false;
   if (filters.dateFrom && new Date(row.ts) < new Date(filters.dateFrom)) return false;
   if (filters.dateTo && new Date(row.ts) > new Date(filters.dateTo)) return false;
@@ -34,9 +38,9 @@ function matchesFilters(row: RequestRow, filters: RequestFilters): boolean {
  * If Realtime drops, a slow poll keeps the table current; the header shows which
  * mode is active so nobody mistakes a fallback for a live feed.
  */
-export function useRequestFeed(filters: RequestFilters = EMPTY_FILTERS): FeedState {
+export function useRequestFeed(filters: RequestFilters = EMPTY_FILTERS, enabled = true): FeedState {
   const [rows, setRows] = useState<RequestRow[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(enabled);
   const [error, setError] = useState("");
   const [live, setLive] = useState(false);
   const [lastEventAt, setLastEventAt] = useState<string | null>(null);
@@ -44,6 +48,7 @@ export function useRequestFeed(filters: RequestFilters = EMPTY_FILTERS): FeedSta
   filtersRef.current = filters;
 
   const refresh = useCallback(async () => {
+    if (!enabled) return;
     setLoading(true);
     try {
       const next = await fetchRecent(filtersRef.current);
@@ -54,13 +59,21 @@ export function useRequestFeed(filters: RequestFilters = EMPTY_FILTERS): FeedSta
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [enabled]);
 
   useEffect(() => {
+    if (!enabled) {
+      setRows([]);
+      setLoading(false);
+      setError("");
+      setLive(false);
+      return;
+    }
     void refresh();
-  }, [refresh, filters.ip, filters.user, filters.host, filters.verdict, filters.dateFrom, filters.dateTo, filters.hash]);
+  }, [enabled, refresh, filters.ip, filters.user, filters.host, filters.kind, filters.verdict, filters.classifier, filters.dateFrom, filters.dateTo, filters.hash]);
 
   useEffect(() => {
+    if (!enabled) return;
     let active = true;
     let unsubscribe: (() => void) | null = null;
     let pollTimer: number | null = null;
@@ -110,7 +123,7 @@ export function useRequestFeed(filters: RequestFilters = EMPTY_FILTERS): FeedSta
       stopPolling();
       unsubscribe?.();
     };
-  }, [refresh]);
+  }, [enabled, refresh]);
 
   return { rows, loading, error, live, lastEventAt, refresh };
 }

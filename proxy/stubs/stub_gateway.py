@@ -146,6 +146,7 @@ def create_stub_gateway_app(state: StubGatewayState | None = None) -> tuple[Fast
         trust = 0.3 if req.kind == "file" else 0.6
         tier0_hit = False
         tier0_rules: list[str] = []
+        findings: list[dict[str, Any]] = []
 
         if req.kind == "prompt" and req.prompt is not None:
             if gw_state.enforce_file_clearing:
@@ -156,35 +157,83 @@ def create_stub_gateway_app(state: StubGatewayState | None = None) -> tuple[Fast
                         score = 0.99
                         tier0_hit = True
                         tier0_rules = ["uncleared_file"]
+                        findings.append(
+                            {
+                                "category": "Uncleared Attachment",
+                                "rule": "uncleared-file",
+                                "location": "attachments",
+                                "summary": f"Prompt references attached file '{fid}' that has not passed security inspection.",
+                                "detected_text": fid,
+                                "score": 1.0,
+                            }
+                        )
                         break
 
             if verdict == "ALLOW":
-                combined = "\n".join([req.prompt.text, *(h.text for h in req.prompt.history)]).upper()
+                combined_raw = "\n".join([req.prompt.text, *(h.text for h in req.prompt.history)])
+                combined = combined_raw.upper()
                 for kw in gw_state.block_keywords:
-                    if kw.upper() in combined:
+                    idx = combined.find(kw.upper())
+                    if idx >= 0:
+                        matched = " ".join(combined_raw[max(0, idx - 20) : idx + len(kw) + 40].split())
                         verdict = "BLOCK"
-                        reason = f"prompt matches injection rule ({kw.lower()})"
+                        reason = f"prompt matches injection rule ({kw.lower()}): {matched!r}"
                         score = 0.94
                         tier0_hit = True
                         tier0_rules = ["stub_keyword"]
+                        findings.append(
+                            {
+                                "category": "Instruction Override",
+                                "rule": "tier0:stub_keyword",
+                                "location": "prompt",
+                                "summary": f"Prompt matched injection keyword '{kw.lower()}'.",
+                                "detected_text": matched,
+                                "score": 0.94,
+                            }
+                        )
                         break
                 else:
                     for kw in gw_state.flag_keywords:
-                        if kw.upper() in combined:
+                        idx = combined.find(kw.upper())
+                        if idx >= 0:
+                            matched = " ".join(combined_raw[max(0, idx - 20) : idx + len(kw) + 40].split())
                             verdict = "FLAG"
-                            reason = f"grey-zone marker ({kw.lower()})"
+                            reason = f"grey-zone marker ({kw.lower()}): {matched!r}"
                             score = 0.62
+                            findings.append(
+                                {
+                                    "category": "Suspicious Instruction Pattern",
+                                    "rule": "stub_flag",
+                                    "location": "prompt",
+                                    "summary": f"Prompt matched grey-zone keyword '{kw.lower()}'.",
+                                    "detected_text": matched,
+                                    "score": 0.62,
+                                }
+                            )
                             break
 
         elif req.kind == "file" and req.file is not None:
-            content_upper = (raw_bytes or b"").decode("utf-8", errors="ignore").upper()
+            content_raw = (raw_bytes or b"").decode("utf-8", errors="ignore")
+            content_upper = content_raw.upper()
             for kw in gw_state.block_keywords:
-                if kw.upper() in content_upper:
+                idx = content_upper.find(kw.upper())
+                if idx >= 0:
+                    matched = " ".join(content_raw[max(0, idx - 20) : idx + len(kw) + 40].split())
                     verdict = "BLOCK"
-                    reason = f"hidden text in {req.file.name} matches injection rule"
+                    reason = f"hidden text in {req.file.name} matches injection rule: {matched!r}"
                     score = 0.92
                     tier0_hit = True
                     tier0_rules = ["stub_file_keyword"]
+                    findings.append(
+                        {
+                            "category": "Concealed / Hidden Text",
+                            "rule": "tier0:stub_file_keyword",
+                            "location": req.file.name,
+                            "summary": f"File {req.file.name} matched injection keyword '{kw.lower()}'.",
+                            "detected_text": matched,
+                            "score": 0.92,
+                        }
+                    )
                     break
             if verdict != "BLOCK":
                 gw_state.cleared_hashes.add(req.file.sha256)
@@ -194,6 +243,8 @@ def create_stub_gateway_app(state: StubGatewayState | None = None) -> tuple[Fast
         delta = 1.0 if verdict == "BLOCK" else 0.0
         new_credit = gw_state.bad_credit_by_ip.get(req.client_ip, 0.0) + delta
         gw_state.bad_credit_by_ip[req.client_ip] = new_credit
+
+        from proxy.models import DetectionFinding
 
         return ScanResponse(
             request_id=req.request_id,
@@ -208,6 +259,7 @@ def create_stub_gateway_app(state: StubGatewayState | None = None) -> tuple[Fast
             tier1=score,
             tier2=None,
             signals=[SignalShare(name="stub_rule", share=1.0)],
+            findings=[DetectionFinding(**f) for f in findings],
             latency_ms=1.0,
             bad_credit=new_credit,
             bad_credit_delta=delta,

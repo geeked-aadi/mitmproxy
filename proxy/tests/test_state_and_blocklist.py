@@ -109,22 +109,38 @@ def test_blocklist_blocks_before_scanning_and_retains_list_on_outage() -> None:
     assert prompt_flow.response is not None
     assert prompt_flow.response.status_code == 200
     assert BLOCKED_USER_TEXT in prompt_flow.response.text
+    assert "Access Blocked by Security Administrator" in prompt_flow.response.text
+    assert "excessive bad credit" in prompt_flow.response.text
     assert len(gw_state.scan_requests) == 0
     assert len(gw_state.events) == 1
     assert gw_state.events[0].verdict == "BLOCK"
     assert gw_state.events[0].action == "synthetic_reply"
     assert "user_blocked" in gw_state.events[0].reason
 
-    # 2. Blocked user on upload -> 400 upload error with blocked text
+    # Telemetry path from blocked user is blocked with 403 without spamming audit events
+    tel_flow = make_json_flow("https://chatgpt.com/ces/v1/t", {"ev": 1}, client_ip=blocked_ip)
+    asyncio.run(addon.request(tel_flow))
+    assert tel_flow.response is not None
+    assert tel_flow.response.status_code == 403
+    assert len(gw_state.events) == 1
+
+    # 2. Blocked user on upload -> accepted at upload time, fault deferred to prompt send
     up_flow = make_multipart_flow(
         "https://chatgpt.com/backend-api/files",
         parts=[("file", "doc.txt", "text/plain", b"hello")],
         client_ip=blocked_ip,
     )
     asyncio.run(addon.request(up_flow))
-    assert up_flow.response is not None
-    assert up_flow.response.status_code == 400
-    assert BLOCKED_USER_TEXT in up_flow.response.text
+    assert up_flow.response is None
+    from mitmproxy import http as mitm_http
+
+    up_flow.response = mitm_http.Response.make(
+        200,
+        json.dumps({"status": "success", "file_id": "file-blk-1"}).encode("utf-8"),
+        {"Content-Type": "application/json"},
+    )
+    asyncio.run(addon.response(up_flow))
+    assert addon.state.is_file_blocked("file-blk-1")
 
     # 3. Blocked user on non-adapter allowlisted GET -> 403 with blocked text
     get_flow = make_flow("GET", "https://chatgpt.com/", client_ip=blocked_ip)

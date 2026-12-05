@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import TYPE_CHECKING, Any, ClassVar
+from urllib.parse import urlparse
 from uuid import uuid4
 
 from mitmproxy import http
@@ -31,6 +33,7 @@ from proxy.models import (
     SiteName,
     VerdictDirective,
 )
+from proxy.state import PresignedUpload
 
 if TYPE_CHECKING:
     from proxy.state import ConversationState
@@ -53,9 +56,71 @@ _UPLOAD_PATHS = frozenset(
     }
 )
 
+_PRESIGNED_CONTROL_RE = re.compile(
+    r"^/backend-api/files(?:/upload_reservations(?:/[^/]+(?:/[^/]+)?)?|/process_upload_stream|/library|/create|/prepare|/complete|/([^/]+)/uploaded)?/?$",
+    re.IGNORECASE,
+)
+
+
+def _extract_file_id_from_obj(obj: dict[str, Any]) -> str | None:
+    """Extract a ChatGPT file_id from common JSON keys or asset pointers."""
+    for key in ("file_id", "id"):
+        val = obj.get(key)
+        if isinstance(val, str) and val:
+            return val
+    pointer = obj.get("asset_pointer")
+    if isinstance(pointer, str) and pointer:
+        for prefix in ("file-service://", "sediment://"):
+            if pointer.startswith(prefix):
+                pointer = pointer[len(prefix) :]
+        return pointer or None
+    return None
+
+
+def _collect_presigned_entries(
+    node: Any,
+    fallback_file_id: str | None = None,
+    fallback_name: str = "upload.bin",
+    fallback_mime: str = "application/octet-stream",
+) -> list[dict[str, str | None]]:
+    """Recursively collect {upload_url, file_id, file_name, mime_type} entries from JSON."""
+    found: list[dict[str, str | None]] = []
+    if isinstance(node, list):
+        for item in node:
+            found.extend(
+                _collect_presigned_entries(item, fallback_file_id, fallback_name, fallback_mime)
+            )
+        return found
+    if not isinstance(node, dict):
+        return found
+
+    local_fid = _extract_file_id_from_obj(node) or fallback_file_id
+    local_name = str(
+        node.get("file_name") or node.get("filename") or node.get("name") or fallback_name
+    )
+    local_mime = str(
+        node.get("mime_type") or node.get("content_type") or fallback_mime
+    )
+    url = node.get("upload_url") or node.get("presigned_url")
+    if isinstance(url, str) and url.startswith(("http://", "https://")):
+        found.append(
+            {
+                "upload_url": url,
+                "file_id": local_fid,
+                "file_name": local_name,
+                "mime_type": local_mime,
+            }
+        )
+    for key, val in node.items():
+        if key in ("upload_url", "presigned_url"):
+            continue
+        if isinstance(val, (dict, list)):
+            found.extend(_collect_presigned_entries(val, local_fid, local_name, local_mime))
+    return found
+
 
 class ChatGPTAdapter(SiteAdapter):
-    """Adapter for ChatGPT web UI multipart uploads and SSE conversations."""
+    """Adapter for ChatGPT web UI multipart uploads, presigned uploads, and SSE conversations."""
 
     site: ClassVar[SiteName] = "chatgpt"
     hosts: ClassVar[frozenset[str]] = frozenset({"chatgpt.com", "chat.openai.com"})
@@ -75,15 +140,156 @@ class ChatGPTAdapter(SiteAdapter):
     def is_upload(self, flow: http.HTTPFlow) -> bool:
         return request_path(flow) in _UPLOAD_PATHS
 
+    @classmethod
+    def is_presigned_control(cls, flow: http.HTTPFlow) -> bool:
+        """Return True for ChatGPT JSON file reservation / upload finalization calls."""
+        host = flow.request.pretty_host.lower()
+        if host not in cls.hosts or flow.request.method.upper() != "POST":
+            return False
+        path = request_path(flow)
+        if not _PRESIGNED_CONTROL_RE.match(path):
+            return False
+        ct = flow.request.headers.get("content-type", "").lower()
+        return "multipart/" not in ct and "application/octet-stream" not in ct
+
+    @classmethod
+    def extract_presign_request_meta(cls, flow: http.HTTPFlow) -> dict[str, Any]:
+        """Extract requested file_name, mime_type, and file_id from ChatGPT JSON control body/path."""
+        meta: dict[str, Any] = {
+            "file_name": "upload.bin",
+            "mime_type": "application/octet-stream",
+            "file_id": None,
+            "path": request_path(flow),
+        }
+        m = _PRESIGNED_CONTROL_RE.match(request_path(flow))
+        if m and m.group(1):
+            meta["file_id"] = m.group(1)
+        try:
+            data = parse_json_body(flow.request)
+        except ValueError:
+            return meta
+        if isinstance(data, dict):
+            fid = _extract_file_id_from_obj(data)
+            if fid:
+                meta["file_id"] = fid
+            fname = data.get("file_name") or data.get("filename") or data.get("name")
+            if isinstance(fname, str) and fname:
+                meta["file_name"] = fname
+            mime = data.get("mime_type") or data.get("content_type")
+            if isinstance(mime, str) and mime:
+                meta["mime_type"] = mime
+            file_obj = data.get("file")
+            if isinstance(file_obj, dict):
+                if not meta["file_id"]:
+                    meta["file_id"] = _extract_file_id_from_obj(file_obj)
+                f_name = file_obj.get("file_name") or file_obj.get("filename") or file_obj.get("name")
+                if isinstance(f_name, str) and f_name:
+                    meta["file_name"] = f_name
+                f_mime = file_obj.get("mime_type") or file_obj.get("content_type")
+                if isinstance(f_mime, str) and f_mime:
+                    meta["mime_type"] = f_mime
+            files_list = data.get("files") or data.get("reservations")
+            if isinstance(files_list, list) and files_list and isinstance(files_list[0], dict):
+                first = files_list[0]
+                if not meta["file_id"]:
+                    meta["file_id"] = _extract_file_id_from_obj(first)
+                f_name = first.get("file_name") or first.get("filename") or first.get("name")
+                if isinstance(f_name, str) and f_name:
+                    meta["file_name"] = f_name
+                f_mime = first.get("mime_type") or first.get("content_type")
+                if isinstance(f_mime, str) and f_mime:
+                    meta["mime_type"] = f_mime
+        return meta
+
+    @classmethod
+    def extract_presigned_uploads(
+        cls,
+        flow: http.HTTPFlow,
+        meta: dict[str, Any] | None = None,
+    ) -> list[PresignedUpload]:
+        """Extract PresignedUpload entries from a ChatGPT JSON reservation/files response."""
+        if flow.response is None:
+            return []
+        try:
+            body = decode_response_body(flow.response)
+            data = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return []
+        req_meta = meta or {}
+        entries = _collect_presigned_entries(
+            data,
+            fallback_file_id=req_meta.get("file_id"),
+            fallback_name=str(req_meta.get("file_name") or "upload.bin"),
+            fallback_mime=str(req_meta.get("mime_type") or "application/octet-stream"),
+        )
+        client_ip = get_client_ip(flow)
+        uploads: list[PresignedUpload] = []
+        for entry in entries:
+            url = str(entry["upload_url"] or "")
+            parsed = urlparse(url)
+            if not parsed.hostname:
+                continue
+            uploads.append(
+                PresignedUpload(
+                    upload_url=url,
+                    host=parsed.hostname.lower(),
+                    path=parsed.path or "/",
+                    file_id=entry["file_id"],
+                    file_name=str(entry["file_name"] or "upload.bin"),
+                    mime_type=str(entry["mime_type"] or "application/octet-stream"),
+                    site=cls.site,
+                    client_ip=client_ip,
+                )
+            )
+        return uploads
+
     def parse(self, flow: http.HTTPFlow) -> list[ParsedRequest]:
         host = flow.request.pretty_host.lower()
         if self.is_upload(flow):
             return self._parse_upload(flow, host)
         return [self._parse_conversation(flow, host)]
 
+    def parse_presigned_put(
+        self,
+        flow: http.HTTPFlow,
+        presigned: PresignedUpload,
+    ) -> list[ParsedRequest]:
+        """Parse the binary or multipart body sent to a ChatGPT presigned upload URL."""
+        host = flow.request.pretty_host.lower()
+        body = decode_request_body(flow.request)
+        ct = flow.request.headers.get("content-type", "")
+        return self._parse_upload_bytes(
+            flow=flow,
+            host=host,
+            body=body,
+            ct=ct,
+            fallback_name=presigned.file_name,
+            fallback_mime=presigned.mime_type,
+        )
+
     def _parse_upload(self, flow: http.HTTPFlow, host: str) -> list[ParsedRequest]:
         body = decode_request_body(flow.request)
         ct = flow.request.headers.get("content-type", "")
+        fallback_name = flow.request.headers.get("x-file-name") or "upload.bin"
+        return self._parse_upload_bytes(
+            flow=flow,
+            host=host,
+            body=body,
+            ct=ct,
+            fallback_name=fallback_name,
+            fallback_mime=ct or "application/octet-stream",
+        )
+
+    def _parse_upload_bytes(
+        self,
+        *,
+        flow: http.HTTPFlow,
+        host: str,
+        body: bytes,
+        ct: str,
+        fallback_name: str,
+        fallback_mime: str,
+    ) -> list[ParsedRequest]:
         client_ip = get_client_ip(flow)
 
         if "multipart/" in ct.lower():
@@ -105,7 +311,7 @@ class ChatGPTAdapter(SiteAdapter):
                             host=host,
                             site=self.site,
                             file=FileMeta(
-                                name=part.filename or "upload.bin",
+                                name=part.filename or fallback_name,
                                 mime=part.content_type,
                                 size=len(part.data),
                                 sha256=sha256_hex(part.data),
@@ -116,26 +322,23 @@ class ChatGPTAdapter(SiteAdapter):
                 )
             return out
 
-        if body:
-            name = flow.request.headers.get("x-file-name") or "upload.bin"
-            return [
-                ParsedRequest(
-                    scan_request=ScanRequest(
-                        kind="file",
-                        client_ip=client_ip,
-                        host=host,
-                        site=self.site,
-                        file=FileMeta(
-                            name=name,
-                            mime=ct or "application/octet-stream",
-                            size=len(body),
-                            sha256=sha256_hex(body),
-                        ),
+        return [
+            ParsedRequest(
+                scan_request=ScanRequest(
+                    kind="file",
+                    client_ip=client_ip,
+                    host=host,
+                    site=self.site,
+                    file=FileMeta(
+                        name=fallback_name,
+                        mime=ct or fallback_mime,
+                        size=len(body),
+                        sha256=sha256_hex(body),
                     ),
-                    raw_bytes=body,
-                )
-            ]
-        raise ValueError("Empty ChatGPT upload body")
+                ),
+                raw_bytes=body,
+            )
+        ]
 
     def _parse_conversation(self, flow: http.HTTPFlow, host: str) -> ParsedRequest:
         data = parse_json_body(flow.request)
@@ -167,7 +370,7 @@ class ChatGPTAdapter(SiteAdapter):
             if isinstance(meta, dict) and isinstance(meta.get("attachments"), list):
                 for att in meta["attachments"]:
                     if isinstance(att, dict):
-                        fid = att.get("id") or att.get("file_id")
+                        fid = att.get("id") or att.get("file_id") or att.get("fileId") or att.get("file_token")
                         if isinstance(fid, str) and fid:
                             file_ids.append(fid)
 
@@ -176,7 +379,7 @@ class ChatGPTAdapter(SiteAdapter):
         if isinstance(data.get("attachments"), list):
             for att in data["attachments"]:
                 if isinstance(att, dict):
-                    fid = att.get("id") or att.get("file_id")
+                    fid = att.get("id") or att.get("file_id") or att.get("fileId") or att.get("file_token")
                     if isinstance(fid, str) and fid:
                         file_ids.append(fid)
 

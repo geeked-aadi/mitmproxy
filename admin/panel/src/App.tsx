@@ -1,18 +1,21 @@
-/** App shell: login gate, tabs, live feed, detail and user drawers. */
+/** App shell: login gate, tabs, live feed, user blocking, detail and user drawers. */
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ConfigError, supabase } from "./lib/supabase";
+import { fetchBlocked, unblockUser } from "./lib/api";
 import { Login, SignOutButton } from "./components/Login";
 import { RequestTable } from "./components/RequestTable";
 import { RequestDetail } from "./components/RequestDetail";
 import { UserPage } from "./components/UserPage";
 import { OnlineUsers } from "./components/OnlineUsers";
+import { BlockedUsers } from "./components/BlockedUsers";
+import { BlockUserModal, type BlockTarget } from "./components/BlockUserModal";
 import { AuditLog } from "./components/AuditLog";
 import { useRequestFeed } from "./hooks/useRequestFeed";
-import type { AdminSession, RequestFilters, RequestRow } from "./types";
+import type { AdminSession, BlockedRow, RequestFilters, RequestRow } from "./types";
 import { EMPTY_FILTERS } from "./types";
 
-type Tab = "requests" | "online" | "audit";
+type Tab = "requests" | "online" | "blocked" | "audit";
 
 export default function App() {
   const [session, setSession] = useState<AdminSession | null>(null);
@@ -21,8 +24,43 @@ export default function App() {
   const [filters, setFilters] = useState<RequestFilters>(EMPTY_FILTERS);
   const [selected, setSelected] = useState<RequestRow | null>(null);
   const [userIp, setUserIp] = useState<string | null>(null);
+  const [blockedMap, setBlockedMap] = useState<Record<string, BlockedRow>>({});
+  const [blockTarget, setBlockTarget] = useState<BlockTarget | null>(null);
+  const [busyBlockIp, setBusyBlockIp] = useState<string | null>(null);
+  const [blockError, setBlockError] = useState("");
 
-  const feed = useRequestFeed(filters);
+  const feed = useRequestFeed(filters, Boolean(session));
+
+  const loadBlocked = useCallback(async () => {
+    if (!session) return;
+    try {
+      const rows = await fetchBlocked();
+      const map: Record<string, BlockedRow> = {};
+      for (const row of rows) {
+        map[row.ip] = row;
+      }
+      setBlockedMap(map);
+      setBlockError("");
+    } catch (exc) {
+      setBlockError(exc instanceof Error ? exc.message : String(exc));
+    }
+  }, [session]);
+
+  useEffect(() => {
+    if (!session) {
+      setBlockedMap({});
+      return;
+    }
+    void loadBlocked();
+  }, [session, loadBlocked, tab]);
+
+  const blockedRows = useMemo(
+    () =>
+      Object.values(blockedMap).sort((a, b) =>
+        a.blocked_at < b.blocked_at ? 1 : -1,
+      ),
+    [blockedMap],
+  );
 
   const handleSession = useCallback((next: AdminSession | null) => {
     setSession(next);
@@ -35,6 +73,39 @@ export default function App() {
       }
     }
   }, []);
+
+  const handleBlockChanged = useCallback((ip: string, row: BlockedRow | null) => {
+    setBlockedMap((prev) => {
+      const next = { ...prev };
+      if (row) next[ip] = row;
+      else delete next[ip];
+      return next;
+    });
+  }, []);
+
+  const openBlockModal = useCallback(
+    (ip: string, user: string | null, suggestedReason?: string, editableIp = false) => {
+      setBlockTarget({ ip, user, suggestedReason, editableIp });
+    },
+    [],
+  );
+
+  const handleUnblockUser = useCallback(
+    async (ip: string, user: string | null) => {
+      if (!session) return;
+      setBusyBlockIp(ip);
+      setBlockError("");
+      try {
+        await unblockUser(session, ip, user, "unblocked from admin panel");
+        handleBlockChanged(ip, null);
+      } catch (exc) {
+        setBlockError(exc instanceof Error ? exc.message : String(exc));
+      } finally {
+        setBusyBlockIp(null);
+      }
+    },
+    [session, handleBlockChanged],
+  );
 
   if (configError) {
     return (
@@ -70,6 +141,9 @@ export default function App() {
             <button type="button" className={tab === "online" ? "tab active" : "tab"} onClick={() => setTab("online")}>
               Online
             </button>
+            <button type="button" className={tab === "blocked" ? "tab active" : "tab"} onClick={() => setTab("blocked")}>
+              Blocked{blockedRows.length > 0 ? ` (${blockedRows.length})` : ""}
+            </button>
             <button type="button" className={tab === "audit" ? "tab active" : "tab"} onClick={() => setTab("audit")}>
               Audit
             </button>
@@ -79,10 +153,13 @@ export default function App() {
               setSession(null);
               setSelected(null);
               setUserIp(null);
+              setBlockTarget(null);
             }}
           />
         </div>
       </header>
+
+      {blockError && <p className="error">{blockError}</p>}
 
       {tab === "requests" && (
         <>
@@ -91,6 +168,14 @@ export default function App() {
             filters={filters}
             onFilters={setFilters}
             onSelect={setSelected}
+            onOpenUser={(ip) => {
+              setUserIp(ip);
+              setSelected(null);
+            }}
+            blockedIps={blockedMap}
+            onBlockUser={(ip, user, reason) => openBlockModal(ip, user, reason)}
+            onUnblockUser={handleUnblockUser}
+            busyBlockIp={busyBlockIp}
             loading={feed.loading}
             error={feed.error}
             live={feed.live}
@@ -101,6 +186,10 @@ export default function App() {
             <RequestDetail
               row={selected}
               session={session}
+              blockedRow={blockedMap[selected.client_ip] ?? null}
+              busyBlock={busyBlockIp === selected.client_ip}
+              onBlockUser={(ip, user, reason) => openBlockModal(ip, user, reason)}
+              onUnblockUser={handleUnblockUser}
               onClose={() => setSelected(null)}
               onOpenUser={(ip) => {
                 setUserIp(ip);
@@ -111,7 +200,28 @@ export default function App() {
         </>
       )}
 
-      {tab === "online" && <OnlineUsers session={session} onOpenUser={setUserIp} />}
+      {tab === "online" && (
+        <OnlineUsers
+          session={session}
+          onOpenUser={setUserIp}
+          blockedIps={blockedMap}
+          onBlockUser={(ip, user) => openBlockModal(ip, user)}
+          onUnblockUser={handleUnblockUser}
+          busyBlockIp={busyBlockIp}
+        />
+      )}
+
+      {tab === "blocked" && (
+        <BlockedUsers
+          blockedRows={blockedRows}
+          onOpenUser={setUserIp}
+          onBlockNew={() => openBlockModal("", null, "Blocked by administrator", true)}
+          onUnblock={handleUnblockUser}
+          busyIp={busyBlockIp}
+          error={blockError}
+        />
+      )}
+
       {tab === "audit" && <AuditLog />}
 
       {userIp && (
@@ -123,6 +233,19 @@ export default function App() {
             setSelected(row);
             setUserIp(null);
             setTab("requests");
+          }}
+          onBlockChanged={handleBlockChanged}
+        />
+      )}
+
+      {blockTarget && (
+        <BlockUserModal
+          target={blockTarget}
+          session={session}
+          onClose={() => setBlockTarget(null)}
+          onBlocked={(row) => {
+            handleBlockChanged(row.ip, row);
+            setBlockTarget(null);
           }}
         />
       )}

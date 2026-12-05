@@ -78,8 +78,9 @@ export interface CreditEvent {
   user: string | null;
   delta: number;
   total_after: number;
-  severity: "flag" | "block";
+  severity: "flag" | "block" | "reversal";
   reason: string;
+  reversed_request_id?: string | null;
 }
 
 export interface UserRow {
@@ -127,11 +128,15 @@ export interface AdminAction {
   metadata: Record<string, unknown>;
 }
 
+export type ClassifierFilter = "hide_zero" | "nonzero" | "all";
+
 export interface RequestFilters {
   ip: string;
   user: string;
   host: string;
+  kind: "" | Kind;
   verdict: "" | Verdict;
+  classifier: ClassifierFilter;
   dateFrom: string;
   dateTo: string;
   hash: string;
@@ -141,7 +146,9 @@ export const EMPTY_FILTERS: RequestFilters = {
   ip: "",
   user: "",
   host: "",
+  kind: "",
   verdict: "",
+  classifier: "hide_zero",
   dateFrom: "",
   dateTo: "",
   hash: "",

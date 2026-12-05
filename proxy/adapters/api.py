@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 
 class ApiAdapter(SiteAdapter):
-    """Adapter for documented REST/SSE APIs (OpenAI, Anthropic, Gemini API)."""
+    """Adapter for documented REST/SSE APIs (OpenAI, Anthropic, Gemini API, DeepSeek API, Moonshot/Kimi API)."""
 
     site: ClassVar[SiteName] = "api"
     hosts: ClassVar[frozenset[str]] = frozenset(
@@ -45,6 +45,9 @@ class ApiAdapter(SiteAdapter):
             "api.openai.com",
             "api.anthropic.com",
             "generativelanguage.googleapis.com",
+            "api.deepseek.com",
+            "api.moonshot.cn",
+            "api.moonshot.ai",
         }
     )
 
@@ -53,8 +56,15 @@ class ApiAdapter(SiteAdapter):
         if host not in self.hosts or flow.request.method.upper() != "POST":
             return False
         path = request_path(flow)
-        if host == "api.openai.com":
-            return path in ("/v1/chat/completions", "/v1/responses", "/v1/completions", "/v1/files")
+        if host in ("api.openai.com", "api.deepseek.com", "api.moonshot.cn", "api.moonshot.ai"):
+            return path in (
+                "/v1/chat/completions",
+                "/chat/completions",
+                "/v1/responses",
+                "/v1/completions",
+                "/v1/files",
+                "/files",
+            )
         if host == "api.anthropic.com":
             return path in ("/v1/messages", "/v1/files")
         if host == "generativelanguage.googleapis.com":
@@ -64,8 +74,8 @@ class ApiAdapter(SiteAdapter):
     def is_upload(self, flow: http.HTTPFlow) -> bool:
         host = flow.request.pretty_host.lower()
         path = request_path(flow)
-        if host in ("api.openai.com", "api.anthropic.com"):
-            return path == "/v1/files"
+        if host in ("api.openai.com", "api.anthropic.com", "api.deepseek.com", "api.moonshot.cn", "api.moonshot.ai"):
+            return path in ("/v1/files", "/files")
         if host == "generativelanguage.googleapis.com":
             return path.startswith("/upload/")
         return False
@@ -78,7 +88,7 @@ class ApiAdapter(SiteAdapter):
         if not isinstance(data, dict):
             raise ValueError("API prompt payload must be a JSON object")
 
-        if host == "api.openai.com":
+        if host in ("api.openai.com", "api.deepseek.com", "api.moonshot.cn", "api.moonshot.ai"):
             return [self._parse_openai_prompt(flow, host, data)]
         if host == "api.anthropic.com":
             return [self._parse_anthropic_prompt(flow, host, data)]

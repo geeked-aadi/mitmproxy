@@ -91,10 +91,19 @@ class WorkerConfig:
 
     @classmethod
     def from_env(cls) -> WorkerConfig:
+        supabase_url = os.environ.get("SUPABASE_URL", "")
+        service_key = (
+            os.environ.get("SUPABASE_SERVICE_KEY")
+            or os.environ.get("SUPABASE_KEY", "")
+        )
+        # Prefer PostgREST when SUPABASE_URL + service key are set; SUPABASE_DB_URL
+        # is for migrations/seed (and db.*.supabase.co is IPv6-only on Supabase).
+        sql_dsn = os.environ.get("SYNC_SQL_DSN", "")
+        if not sql_dsn and not (supabase_url and service_key):
+            sql_dsn = os.environ.get("SUPABASE_DB_URL", "")
         return cls(
-            supabase_url=os.environ.get("SUPABASE_URL", ""),
-            service_key=os.environ.get("SUPABASE_SERVICE_KEY")
-            or os.environ.get("SUPABASE_KEY", ""),
+            supabase_url=supabase_url,
+            service_key=service_key,
             events_path=Path(os.environ.get("SYNC_EVENTS_PATH", DEFAULT_EVENTS)),
             spool_path=Path(os.environ.get("SYNC_SPOOL_PATH", DEFAULT_SPOOL)),
             state_path=Path(os.environ.get("SYNC_STATE_PATH", DEFAULT_STATE)),
@@ -104,7 +113,7 @@ class WorkerConfig:
             poll_interval_s=float(os.environ.get("SYNC_POLL_INTERVAL_S", "1.0")),
             users_interval_s=float(os.environ.get("SYNC_USERS_INTERVAL_S", "60")),
             max_backoff_s=float(os.environ.get("SYNC_MAX_BACKOFF_S", "30")),
-            sql_dsn=os.environ.get("SUPABASE_DB_URL", ""),
+            sql_dsn=sql_dsn,
         )
 
 

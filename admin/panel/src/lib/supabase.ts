@@ -14,7 +14,7 @@ export class ConfigError extends Error {}
 export function createSupabase(): SupabaseClient {
   if (!url || !anonKey) {
     throw new ConfigError(
-      "VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY must be set in admin/panel/.env",
+      "VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY must be set in .env",
     );
   }
   return createClient(url, anonKey, {

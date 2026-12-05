@@ -203,7 +203,9 @@ create index if not exists admin_actions_req_idx    on public.admin_actions (req
 -- updated_at maintenance.
 -- ---------------------------------------------------------------------------
 create or replace function public.touch_updated_at() returns trigger
-language plpgsql as $$
+language plpgsql
+set search_path = ''
+as $$
 begin
     new.updated_at := now();
     return new;

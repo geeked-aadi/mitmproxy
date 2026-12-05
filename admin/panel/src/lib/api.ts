@@ -2,6 +2,7 @@
 
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { supabase, RECENT_LIMIT } from "./supabase";
+import { isCompleteRequest, matchesClassifierFilter } from "./format";
 import type {
   ActivityRow,
   AdminAction,
@@ -23,15 +24,24 @@ export interface RequestQuery {
 type FilterBuilder = {
   ilike: (column: string, pattern: string) => FilterBuilder;
   eq: (column: string, value: unknown) => FilterBuilder;
+  gt: (column: string, value: number) => FilterBuilder;
   gte: (column: string, value: string) => FilterBuilder;
   lte: (column: string, value: string) => FilterBuilder;
+  or: (filters: string) => FilterBuilder;
 };
 
 function applyFilters<T>(query: T, filters: RequestFilters): T {
   let q = query as unknown as FilterBuilder;
+  q = q.or("verdict.neq.ALLOW,reason.not.like.unscanned:%");
+  if (filters.classifier === "hide_zero") {
+    q = q.or("verdict.neq.ALLOW,tier1.gt.0,tier2.gt.0");
+  } else if (filters.classifier === "nonzero") {
+    q = q.or("tier1.gt.0,tier2.gt.0");
+  }
   if (filters.ip.trim()) q = q.ilike("client_ip", `%${filters.ip.trim()}%`);
   if (filters.user.trim()) q = q.ilike("user", `%${filters.user.trim()}%`);
   if (filters.host.trim()) q = q.ilike("host", `%${filters.host.trim()}%`);
+  if (filters.kind) q = q.eq("kind", filters.kind);
   if (filters.verdict) q = q.eq("verdict", filters.verdict);
   if (filters.dateFrom) q = q.gte("ts", new Date(filters.dateFrom).toISOString());
   if (filters.dateTo) q = q.lte("ts", new Date(filters.dateTo).toISOString());
@@ -49,7 +59,9 @@ export async function fetchRecent(filters: RequestFilters, limit = RECENT_LIMIT)
   query = applyFilters(query, filters);
   const { data, error } = await query;
   if (error) throw new Error(error.message);
-  return (data ?? []) as RequestRow[];
+  return ((data ?? []) as RequestRow[]).filter(
+    (row) => isCompleteRequest(row) && matchesClassifierFilter(row, filters.classifier),
+  );
 }
 
 export async function fetchRequest(requestId: string): Promise<RequestRow | null> {
@@ -79,10 +91,11 @@ export async function fetchRequestsForIp(ip: string, limit = 200): Promise<Reque
     .from("requests")
     .select("*")
     .eq("client_ip", ip)
+    .or("verdict.neq.ALLOW,reason.not.like.unscanned:%")
     .order("ts", { ascending: false })
     .limit(limit);
   if (error) throw new Error(error.message);
-  return (data ?? []) as RequestRow[];
+  return ((data ?? []) as RequestRow[]).filter(isCompleteRequest);
 }
 
 export async function fetchFlagsForIp(ip: string, limit = 200): Promise<FlagRow[]> {
@@ -288,11 +301,14 @@ export interface RealtimeHandlers {
   onStatus?: (status: "SUBSCRIBED" | "CHANNEL_ERROR" | "TIMED_OUT" | "CLOSED") => void;
 }
 
+let realtimeChannelSeq = 0;
+
 /** Subscribe to inserts/updates on requests, flags and user_activity. */
 export function subscribeRealtime(handlers: RealtimeHandlers): () => void {
   const client = supabase();
+  realtimeChannelSeq += 1;
   const channel: RealtimeChannel = client
-    .channel("admin-live")
+    .channel(`admin-live-${realtimeChannelSeq}`)
     .on(
       "postgres_changes",
       { event: "INSERT", schema: "public", table: "requests" },

@@ -10,26 +10,34 @@ venv/
 .coverage
 htmlcov/
 
-# Node
+# Node / TypeScript
 node_modules/
 dist/
 .vite/
+*.tsbuildinfo
 
 # Secrets and local runtime state
 .env
 .env.local
 .env.*.local
-admin/panel/.env
-admin/panel/.env.local
 *.pem
 *.key
+proxy/certs/
 
-# Local data: the audit log is the source of truth on a deployment, but the
-# generated demo data and sync checkpoints do not belong in git.
+# Local data and downloaded models
 data/audit/*.jsonl
 data/sync/
 data/eval/
 data/.tmp/
+models/
+
+# Editor, IDE, and OS artefacts
+.kilo/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
 
 # Build artefacts
 *.log

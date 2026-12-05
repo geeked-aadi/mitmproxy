@@ -6,7 +6,16 @@ hosts:
   api.openai.com: api
   api.anthropic.com: api
   generativelanguage.googleapis.com: api
+  api.deepseek.com: api
+  chat.deepseek.com: api
+  api.moonshot.cn: api
+  api.moonshot.ai: api
+  kimi.moonshot.cn: api
+  www.kimi.com: api
+  kimi.com: api
   chatgpt.com: chatgpt
   chat.openai.com: chatgpt
   claude.ai: claude
   gemini.google.com: gemini
+  content-push.sandbox.google.com: gemini
+  push.clients6.google.com: gemini

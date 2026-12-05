@@ -36,13 +36,34 @@ class ScanRequest(BaseModel):
     prompt: Prompt | None = None
     file: FileMeta | None = None
 
+class Tier0Match(BaseModel):
+    rule: str
+    category: str = ""
+    description: str = ""
+    matched_text: str = ""
+    excerpt: str = ""
+    location: str = ""
+
+
 class Tier0(BaseModel):
     hit: bool
     rules: list[str]
+    matches: list[Tier0Match] = Field(default_factory=list)
+
 
 class Signal(BaseModel):
     name: str
     share: float
+
+
+class DetectionFinding(BaseModel):
+    category: str
+    rule: str
+    location: str = ""
+    summary: str
+    detected_text: str = ""
+    score: float | None = None
+
 
 class ScanResponse(BaseModel):
     request_id: str
@@ -57,6 +78,7 @@ class ScanResponse(BaseModel):
     tier1: float | None
     tier2: float | None
     signals: list[Signal]
+    findings: list[DetectionFinding] = Field(default_factory=list)
     latency_ms: float
     bad_credit: float
     bad_credit_delta: float
@@ -71,8 +93,21 @@ class EventRecord(BaseModel):
     request_id: str
     client_ip: str
     host: str
-    site: Site
-    kind: Kind
+    site: str
+    kind: str
     verdict: Literal["ALLOW", "FLAG", "BLOCK"]
     action: Literal["forward", "warn_forward", "synthetic_reply", "403"]
     reason: str
+
+
+class OutputScanRequest(BaseModel):
+    request_id: str
+    text: str
+
+
+class OutputScanResponse(BaseModel):
+    request_id: str
+    flagged: bool
+    rules: list[str]
+    reason: str
+    score: float

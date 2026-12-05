@@ -370,3 +370,27 @@ def test_no_sink_configured_raises(tmp_path: Path) -> None:
     worker.read_once()
     with pytest.raises(RuntimeError):
         worker.flush(force=True, max_attempts=1)
+
+
+def test_from_env_prefers_rest_over_supabase_db_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_SERVICE_KEY", "svc-key")
+    monkeypatch.setenv("SUPABASE_DB_URL", "postgresql://postgres:pw@db.example.supabase.co:5432/postgres")
+    monkeypatch.delenv("SYNC_SQL_DSN", raising=False)
+
+    cfg = WorkerConfig.from_env()
+    assert cfg.supabase_url == "https://example.supabase.co"
+    assert cfg.service_key == "svc-key"
+    assert cfg.sql_dsn == ""
+
+
+def test_from_env_falls_back_to_supabase_db_url_without_rest(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_SERVICE_KEY", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    monkeypatch.delenv("SYNC_SQL_DSN", raising=False)
+    monkeypatch.setenv("SUPABASE_DB_URL", "postgresql://postgres:pw@localhost:5432/postgres")
+
+    cfg = WorkerConfig.from_env()
+    assert cfg.sql_dsn == "postgresql://postgres:pw@localhost:5432/postgres"
+
