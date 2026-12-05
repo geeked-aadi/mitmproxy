@@ -21,7 +21,6 @@ A local, tiered application-layer firewall for LLM traffic (`chatgpt.com`, `clau
   - `proxy/state.py`: `ConversationState` for `sha256 <-> file_id` tracking and fake message ID / ancestor parent rewriting.
   - `proxy/stubs/`: `stub_gateway.py` and `blocklist_stub.py` for isolated proxy testing.
   - `proxy/replay.py` & `proxy/fixtures/`: Flow-replay regression harness over `.mitm` and `.har` fixtures (`manifest.json` labels all fixtures as `constructed_from_documented_format`).
-  - `proxy/setup/`: Local CA generation (`generate_ca.sh`), PAC (`proxy.pac`), system proxy helper (`system_proxy.sh`), and `nftables` transparent redirect + QUIC (`UDP 443`) drop rule (`nftables.conf`, `apply_nftables.sh`).
 
 - **`gateway/` (Agent B — Detection Brain)**
   - `gateway/app.py`: FastAPI HTTP API on `127.0.0.1:8787` implementing `GET /health`, `POST /scan`, `POST /scan/file`, `POST /files/link`, `POST /event`, and `POST /scan/output`, with `X-Gateway-Token` auth, per-IP rate limiting, size caps, and cleared-file tracking.
@@ -74,31 +73,9 @@ Point `DEBERTA_ONNX_DIR=models/deberta-v3-base-prompt-injection/onnx` in `.env` 
 
 ---
 
-## 4. Edge Proxy Setup (`proxy/setup/`)
-
-### Local Root CA (Allowlisted Hosts Only)
-
-```bash
-bash proxy/setup/generate_ca.sh
-```
-
-- Creates `proxy/certs/` (`0700`), `mitmproxy-ca-key.pem` (`0600`), `mitmproxy-ca.pem` (`0600`), and `mitmproxy-ca-cert.pem` (`0644`).
-- `proxy/addon.py` implements `tls_clienthello` to set `data.ignore_connection = True` for any SNI not on the host allowlist (`proxy/config/allowlist.yaml`).
-- Install `proxy/certs/mitmproxy-ca-cert.pem` into the client browser/OS trust store.
-
-### Routing Browser Traffic
-
-Choose one of:
-
-- **PAC file** (explicit proxy, allowlist-scoped): point browser/OS PAC URL to `proxy/setup/proxy.pac` (`http://127.0.0.1:8080` for allowlisted hosts, `DIRECT` for everything else).
-- **System proxy env**: `source proxy/setup/system_proxy.sh enable 127.0.0.1:8080`.
-- **Transparent redirect + QUIC drop** (`nftables`):
-  1. Run `mitmdump --mode transparent --listen-port 8080 --set confdir=proxy/certs -s proxy/addon.py` under a dedicated `mitmproxy` system user.
-  2. Apply `proxy/setup/nftables.conf` via `bash proxy/setup/apply_nftables.sh apply` (drops `udp dport 443` so browsers fall back from HTTP/3 QUIC to TCP/HTTPS).
-
 ---
 
-## 5. Run Commands
+## 4. Run Commands
 
 ### Gateway (`gateway/`)
 
@@ -179,7 +156,7 @@ npm --prefix admin/panel run build      # production bundle in admin/panel/dist/
 
 ---
 
-## 6. Frozen Contract Clarifications
+## 5. Frozen Contract Clarifications
 
 (Consolidated from `CONTRACT_CHANGE.md`, opened 2026-12-03.)
 
@@ -205,15 +182,14 @@ npm --prefix admin/panel run build      # production bundle in admin/panel/dist/
 
 ---
 
-## 7. Verification Status
+## 6. Verification Status
 
 - **Verified locally**:
   - `gateway/` HTTP server, extractor/normalizer, Tier 0/1/2, output rail, policy engine, hash-chained audit writer, and `gateway/tests/`.
-  - `proxy/` 26/26 unit/integration tests, 22/22 flow-replay fixtures (`api`, `chatgpt`, `claude`, `gemini`), CA generation permissions, and `mitmproxy==12.3.1` addon loading.
+  - `proxy/` unit/integration tests, 22/22 flow-replay fixtures (`api`, `chatgpt`, `claude`, `gemini`), and mitmproxy addon loading.
   - `admin/sync/`, `shared/`, `tools/`, and `eval/` unit/stub tests.
   - `admin/panel/` TypeScript typecheck (`tsc -b --noEmit`) and production Vite build (`vite build`) reading from root `.env`.
 - **Requires live external services / hardware**:
   - Live Supabase PostgreSQL migrations, RLS, Realtime delivery, and `verify_chain --supabase` (`test_schema_rls.py` skips 10 DB tests when `PIG_TEST_DSN` is unset).
   - Live browser traffic captures against authenticated `chatgpt.com`, `claude.ai`, and `gemini.google.com` sessions.
-  - Host kernel `nftables` / `UDP 443` QUIC drop rule (`apply_nftables.sh`).
   - Image/PDF OCR (`tesseract` binary + `pytesseract` not installed in container).

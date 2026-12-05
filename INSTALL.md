@@ -1,6 +1,6 @@
 # Installation & Initialization Guide
 
-This guide covers cloning, installing dependencies, configuring environment variables, downloading the Hugging Face DeBERTa-v3 ONNX model, initializing the edge proxy and Supabase control plane, and verifying the installation for **Prompt Injection Gateway**.
+This guide covers cloning, installing dependencies, configuring environment variables, downloading the Hugging Face DeBERTa-v3 ONNX model, initializing the Supabase control plane, and verifying **Prompt Injection Gateway**.
 
 ---
 
@@ -10,12 +10,10 @@ Ensure the following tools are installed on your system:
 
 - **Python** `>= 3.11` (with `venv` and `pip`)
 - **Node.js** `>= 18` and **npm** (for the React + Vite admin panel in `admin/panel/`)
-- **OpenSSL** (for generating the local mitmproxy root CA)
 - **Git**
 
 Optional system dependencies:
 - **`tesseract-ocr`** — Required only if you want OCR text extraction from images and scanned PDFs (`pytesseract` is included in Python dependencies, but the `tesseract` binary must be installed separately).
-- **`nftables`** — Required only for Linux transparent proxy mode (`proxy/setup/apply_nftables.sh`).
 - **Supabase project** — Required for the control plane, Postgres audit storage, Realtime dashboard, and admin authentication (local gateway/proxy testing works without it).
 
 ---
@@ -149,36 +147,7 @@ DEBERTA_ONNX_DIR=models/deberta-v3-base-prompt-injection-v2/onnx
 
 ---
 
-## 5. Edge Proxy & Local Root CA Setup
-
-### 5.1 Generate the Local Root CA
-
-```bash
-bash proxy/setup/generate_ca.sh
-```
-
-This creates `proxy/certs/` (`0700`) containing:
-- `mitmproxy-ca-key.pem` (`0600`)
-- `mitmproxy-ca.pem` (`0600`)
-- `mitmproxy-ca-cert.pem` (`0644`)
-
-Install `proxy/certs/mitmproxy-ca-cert.pem` into your browser or OS trust store. `proxy/addon.py` restricts TLS interception (`tls_clienthello`) strictly to hosts listed in `proxy/config/allowlist.yaml`.
-
-### 5.2 Choose a Traffic Routing Mode
-
-- **PAC File (Explicit Proxy)**: Point your browser/OS PAC URL to `proxy/setup/proxy.pac` (routes allowlisted LLM hosts through `127.0.0.1:8080` and sends all other traffic `DIRECT`).
-- **System Proxy Env**:
-  ```bash
-  source proxy/setup/system_proxy.sh enable 127.0.0.1:8080
-  ```
-- **Transparent Mode (`nftables` + QUIC drop)**:
-  ```bash
-  sudo bash proxy/setup/apply_nftables.sh apply
-  ```
-
----
-
-## 6. Initialize Supabase Control Plane (Optional)
+## 5. Initialize Supabase Control Plane (Optional)
 
 If you are running the full control plane and admin UI:
 
@@ -200,9 +169,9 @@ where email = 'admin@example.org';
 
 ---
 
-## 7. Verify Installation & Start Services
+## 6. Verify Installation & Start Services
 
-### 7.1 Run Test Suites
+### 6.1 Run Test Suites
 
 ```bash
 # Gateway tests
@@ -222,7 +191,7 @@ npm --prefix admin/panel run typecheck
 npm --prefix admin/panel run build
 ```
 
-### 7.2 Start the Services
+### 6.2 Start the Services
 
 Open separate terminals for each component:
 
@@ -248,7 +217,7 @@ curl -s http://127.0.0.1:8787/health
 
 ---
 
-## 8. Git Ignore & Repository Hygiene
+## 7. Git Ignore & Repository Hygiene
 
 `.gitignore` is configured to exclude local runtime state, downloaded models, secrets, and build artifacts so the repository stays clean:
 
@@ -258,8 +227,5 @@ curl -s http://127.0.0.1:8787/health
 - **Models & Local Data**: `models/`, `data/audit/*.jsonl`, `data/sync/`, `data/eval/`, `data/.tmp/`
 - **Editor / IDE / OS**: `.kilo/`, `.DS_Store`, `Thumbs.db`, `*.swp`, `*.swo`, `*~`, `*.log`
 
-If `admin/panel/tsconfig.tsbuildinfo` was previously tracked before updating `.gitignore`, untrack it without deleting the local file:
+These exclusions apply to local artifacts; tracked source, tests, and replay fixtures remain versioned.
 
-```bash
-git rm --cached admin/panel/tsconfig.tsbuildinfo
-```

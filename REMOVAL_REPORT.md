@@ -190,3 +190,68 @@ These paths are not part of the tracked-file table and were not staged. Protecte
 ## Phase A Disposition
 
 Six tracked `REMOVE-CANDIDATE` paths are proposed for quarantine. No behavior/code logic changes are proposed. Documentation references to those paths will be removed only after the quarantine commit. Dependency pruning is pending verification of an appropriate baseline package freeze; no dependency file will be renamed unless an existing file is found.
+
+## Baseline Validation (Before Quarantine)
+
+| Check | Result |
+|---|---|
+| Full Python test suite | PASS: 154 passed, 10 skipped (Supabase DB tests require external `PIG_TEST_DSN`). A first attempt using the configured Windows interpreter failed during collection because the environment lacked project dependencies; the needed dependencies were installed into that environment, then this result was obtained. No packages were uninstalled. |
+| Gateway start and health | PASS: Uvicorn started on `127.0.0.1:8787`; `GET /health` returned `status=ok` with HTTP 200. The server was stopped after this check. |
+| mitmdump addon import | PASS: `import proxy.addon` completed. |
+| Replay smoke | PASS: 22 flows across 8 fixture files; matched 22, parsed 22/22, synthetic-valid 12/12, upload-error-valid 10/10. |
+| Panel TypeScript compile | PASS: `tsc -b` completed when run from `admin/panel`. |
+| Panel production build | BLOCKED by local environment: Vite/Rollup cannot load `@rollup/rollup-win32-x64-msvc`; the existing `node_modules` tree contains Linux Rollup packages. `npm run build` also cannot resolve Unix `.bin` shims on Windows. No lockfile or dependency manifest was changed. |
+| `/scan` smoke request | Not sent; replay already supplied the requested smoke flow, and `/scan` would append to the protected local audit log. |
+
+The repository's `.venv` and `proxy/.venv` are Linux environments (`/usr/bin/python`) and cannot be invoked natively by this Windows PowerShell session. Baseline commands used the configured Windows Python and existing Node installation. The local package environment was extended with missing declared/test packages only; nothing was removed.
+
+## Phase B Changes
+
+### Quarantine
+
+Quarantine commit: `986ed39` (`Quarantine non-server deployment files`). Six files moved with `git mv` while retaining their original relative paths under `_attic/`:
+
+| Original path | Quarantined path | Bytes |
+|---|---|---:|
+| `proxy/setup/apply_nftables.sh` | `_attic/proxy/setup/apply_nftables.sh` | 552 |
+| `proxy/setup/generate_ca.sh` | `_attic/proxy/setup/generate_ca.sh` | 1412 |
+| `proxy/setup/nftables.conf` | `_attic/proxy/setup/nftables.conf` | 1002 |
+| `proxy/setup/proxy.pac` | `_attic/proxy/setup/proxy.pac` | 509 |
+| `proxy/setup/system_proxy.sh` | `_attic/proxy/setup/system_proxy.sh` | 915 |
+| `admin/panel/tsconfig.tsbuildinfo` | `_attic/admin/panel/tsconfig.tsbuildinfo` | 450 |
+
+Total moved: 6 files, 4840 bytes (about 0.005 MB). `_attic/` has not been deleted. The tracked build-info file changed when the baseline TypeScript build refreshed it; the refreshed cache is retained in `_attic/` and is not used by the build configuration.
+
+### Documentation and Config Reference Edits
+
+No runtime imports or behavior/configuration keys required removal. Documentation references were removed because they pointed to quarantined files:
+
+| File | Edit |
+|---|---|
+| `README.md` | Removed the `proxy/setup/` architecture bullet and the Linux CA/PAC/system-proxy/nftables setup section; removed nftables verification claims; renumbered remaining sections. |
+| `INSTALL.md` | Removed OpenSSL/nftables prerequisites and CA/PAC/system-proxy/nftables setup instructions; removed the tracked `tsconfig.tsbuildinfo` cleanup command; renumbered remaining sections and clarified local ignore scope. |
+
+### Dependencies
+
+- Added `requirements-server.txt` with 24 pinned direct dependencies imported by the gateway, addon/adapters, admin/sync, evaluation harness, or test suite. Pins came from the selected Python environment after the baseline checks. Optional runtime paths are represented (`psycopg`, `websockets`, `zstandard`, OCR/image and dataset libraries); `reportlab` is included for evaluation/test PDF generation.
+- No dependency was removed from `pyproject.toml`, `proxy/pyproject.toml`, or `admin/panel/package.json`: graph/source checks showed the declared runtime and frontend packages are used, while this copy contains no prior `requirements*.txt` file. Therefore there was no old requirements file to rename to `requirements.pre-cleanup.txt`. Dependencies removed: none.
+- No package was uninstalled. The analysis environment was supplemented with missing packages to enable the full baseline suite; this did not alter a dependency manifest.
+
+### Baseline vs. After
+
+| Check | Baseline | After quarantine | Comparison |
+|---|---|---|---|
+| Full Python test suite | 154 passed, 10 skipped | 154 passed, 10 skipped | Match |
+| Gateway start and `GET /health` | Started at `127.0.0.1:8787`; `status=ok`, HTTP 200 | Started at `127.0.0.1:8787`; `status=ok`, HTTP 200 | Match |
+| mitmdump addon import | `import proxy.addon`: OK | `import proxy.addon`: OK | Match |
+| Replay smoke | 22/22 matched and parsed; synthetic 12/12; upload errors 10/10 | 22/22 matched and parsed; synthetic 12/12; upload errors 10/10 | Match |
+| Panel TypeScript compile | Pass | Pass (`tsc -b --noEmit`) | Match |
+| Panel production build | Blocked: missing Windows Rollup optional package in existing Linux `node_modules` | Same block: missing `@rollup/rollup-win32-x64-msvc` | Same environment limitation |
+
+No functional regressions appeared in the available checks. The panel production bundle could not be compared because the baseline environment already lacks the Windows Rollup binary. The TypeScript check refreshed the quarantined `tsconfig.tsbuildinfo` with case-normalized source paths on Windows; that generated artifact remains in `_attic/`. `git diff --check` reports one non-functional trailing blank line at the end of `INSTALL.md`.
+
+## Remaining Review Items
+
+- `UNSURE`: untracked `.env`, proxy CA key/certificate/DH parameters, local audit JSONL, ignored virtual environments, generated panel `node_modules`, `.pytest_cache`, nested `.kilo` worktree, and untracked `.vscode/settings.json`. They were not read for secrets, staged, moved, or deleted. Review retention and local editor/worktree ownership separately.
+- Model weights/tokenizers are large but required: both DeBERTa directories total approximately 1.50 GB and remain in place.
+- There were no browser extension, Llama/Qwen/Ollama judge, Prompt Guard/MiniLM, Linux service/unit, CI, or Docker files in the tracked tree to quarantine.
