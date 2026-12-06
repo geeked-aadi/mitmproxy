@@ -61,6 +61,13 @@ def test_tls_clienthello_ignores_non_allowlisted_hosts() -> None:
     addon.tls_clienthello(allowed)  # type: ignore[arg-type]
     assert allowed.ignore_connection is False
 
+    onboarding = SimpleNamespace(
+        client_hello=SimpleNamespace(sni="mitm.it"),
+        ignore_connection=False,
+    )
+    addon.tls_clienthello(onboarding)  # type: ignore[arg-type]
+    assert onboarding.ignore_connection is False
+
 
 def test_allow_forwards_byte_identical_even_compressed() -> None:
     addon, gw_state, _ = build_test_addon()

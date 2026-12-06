@@ -328,10 +328,12 @@ class PromptInjectionAddon:
             flow.kill()
 
     def tls_clienthello(self, data: tls.ClientHelloData) -> None:
-        """Restrict local CA TLS interception to allowlisted and active presigned-upload hosts."""
+        """Restrict local CA TLS interception to allowlisted, presigned-upload, and onboarding hosts."""
         sni = data.client_hello.sni
         if sni is not None and not (
-            self.config.is_host_allowed(sni) or self.state.is_presigned_host(sni)
+            sni.lower().rstrip(".") == "mitm.it"
+            or self.config.is_host_allowed(sni)
+            or self.state.is_presigned_host(sni)
         ):
             data.ignore_connection = True
 
