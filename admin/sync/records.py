@@ -41,6 +41,10 @@ REQUEST_COLUMNS: tuple[str, ...] = (
     "bad_credit_delta",
     "excerpt",
     "synthetic_text",
+    "flags",
+    "degraded",
+    "partially_scanned",
+    "tier1_detail",
     "prev_hash",
     "audit_hash",
 )
@@ -58,7 +62,12 @@ def _require(record: Mapping[str, Any], key: str) -> Any:
 
 
 def request_row(record: Mapping[str, Any]) -> dict[str, Any]:
-    """Project a request record onto the requests table columns."""
+    """Project a request record onto the requests table columns.
+
+    Server Edition fields default safely when an older record omits them:
+    ``flags`` -> ``[]``, ``degraded``/``partially_scanned`` -> ``False``,
+    ``tier1_detail`` -> ``None``. That keeps pre-0006 spool replay valid.
+    """
     verdict = str(_require(record, "verdict"))
     row: dict[str, Any] = {column: record.get(column) for column in REQUEST_COLUMNS}
     row["tier0"] = record.get("tier0") or {"hit": False, "rules": []}
@@ -68,6 +77,10 @@ def request_row(record: Mapping[str, Any]) -> dict[str, Any]:
     row["trust"] = float(record.get("trust") or 0.0)
     row["bad_credit"] = float(record.get("bad_credit") or 0.0)
     row["bad_credit_delta"] = float(record.get("bad_credit_delta") or 0.0)
+    row["flags"] = list(record.get("flags") or [])
+    row["degraded"] = bool(record.get("degraded") or False)
+    row["partially_scanned"] = bool(record.get("partially_scanned") or False)
+    row["tier1_detail"] = record.get("tier1_detail")
     if verdict == "ALLOW":
         for column in CONTENT_COLUMNS:
             row[column] = None

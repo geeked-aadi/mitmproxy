@@ -91,11 +91,10 @@ class WorkerConfig:
 
     @classmethod
     def from_env(cls) -> WorkerConfig:
-        supabase_url = os.environ.get("SUPABASE_URL", "")
-        service_key = (
-            os.environ.get("SUPABASE_SERVICE_KEY")
-            or os.environ.get("SUPABASE_KEY", "")
-        )
+        from gateway.config import read_secret_value
+
+        supabase_url = os.environ.get("SUPABASE_URL", "").strip()
+        service_key = read_secret_value("SUPABASE_SERVICE_KEY") or read_secret_value("SUPABASE_KEY")
         # Prefer PostgREST when SUPABASE_URL + service key are set; SUPABASE_DB_URL
         # is for migrations/seed (and db.*.supabase.co is IPv6-only on Supabase).
         sql_dsn = os.environ.get("SYNC_SQL_DSN", "")
@@ -115,6 +114,27 @@ class WorkerConfig:
             max_backoff_s=float(os.environ.get("SYNC_MAX_BACKOFF_S", "30")),
             sql_dsn=sql_dsn,
         )
+
+    @classmethod
+    def from_gateway_config(cls, config_path: Path | None = None) -> WorkerConfig:
+        """Build WorkerConfig from environment overlaid with ``gateway.yaml``."""
+        from gateway.config import load_config, read_secret_value
+
+        cfg = load_config(config_path, required=config_path is not None)
+        base = cls.from_env()
+        if cfg.path is not None:
+            base.events_path = cfg.audit.events_file
+            base.spool_path = cfg.audit.spool_file
+            base.users_yaml_path = cfg.audit.users_file
+            base.state_path = cfg.sync.state_file
+            base.batch_size = cfg.sync.batch_size
+            base.flush_interval_s = cfg.sync.flush_interval_s
+            base.poll_interval_s = cfg.sync.poll_interval_s
+        if not base.service_key:
+            base.service_key = read_secret_value(
+                "SUPABASE_SERVICE_KEY", cfg.secrets.supabase_service_key_file
+            )
+        return base
 
 
 # ---------------------------------------------------------------------------
@@ -200,13 +220,15 @@ class SqlSink:
                 request_id, ts, client_ip, "user", host, site, kind, file, mode,
                 score, trust, tier0, tier1, tier2, signals, verdict, action,
                 latency_ms, reason, bad_credit, bad_credit_delta, excerpt,
-                synthetic_text, prev_hash, audit_hash
+                synthetic_text, flags, degraded, partially_scanned, tier1_detail,
+                prev_hash, audit_hash
             ) values (
                 %(request_id)s, %(ts)s, %(client_ip)s, %(user)s, %(host)s, %(site)s,
                 %(kind)s, %(file)s, %(mode)s, %(score)s, %(trust)s, %(tier0)s,
                 %(tier1)s, %(tier2)s, %(signals)s, %(verdict)s, %(action)s,
                 %(latency_ms)s, %(reason)s, %(bad_credit)s, %(bad_credit_delta)s,
-                %(excerpt)s, %(synthetic_text)s, %(prev_hash)s, %(audit_hash)s
+                %(excerpt)s, %(synthetic_text)s, %(flags)s, %(degraded)s,
+                %(partially_scanned)s, %(tier1_detail)s, %(prev_hash)s, %(audit_hash)s
             )
             on conflict (request_id) do update set
                 verdict = excluded.verdict,
@@ -217,6 +239,10 @@ class SqlSink:
                 bad_credit_delta = excluded.bad_credit_delta,
                 excerpt = excluded.excerpt,
                 synthetic_text = excluded.synthetic_text,
+                flags = excluded.flags,
+                degraded = excluded.degraded,
+                partially_scanned = excluded.partially_scanned,
+                tier1_detail = excluded.tier1_detail,
                 audit_hash = excluded.audit_hash,
                 prev_hash = excluded.prev_hash,
                 synced_at = now()
@@ -224,7 +250,7 @@ class SqlSink:
         with self._conn.cursor() as cursor:
             for row in rows:
                 params = dict(row)
-                for key in ("file", "tier0", "signals"):
+                for key in ("file", "tier0", "signals", "flags", "tier1_detail"):
                     if params.get(key) is not None and not isinstance(params[key], str):
                         params[key] = json.dumps(params[key])
                 cursor.execute(sql, params)
@@ -401,6 +427,10 @@ class WorkerState:
     spool: FileCursor = field(default_factory=FileCursor)
     users_yaml_hash: str = ""
     users_synced_at: str = ""
+    pending: int = 0
+    spool_size: int = 0
+    sync_lag_ms: float | None = None
+    last_error: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -408,6 +438,10 @@ class WorkerState:
             "spool": self.spool.to_dict(),
             "users_yaml_hash": self.users_yaml_hash,
             "users_synced_at": self.users_synced_at,
+            "pending": self.pending,
+            "spool_size": self.spool_size,
+            "sync_lag_ms": self.sync_lag_ms,
+            "last_error": self.last_error,
         }
 
     @classmethod
@@ -423,6 +457,10 @@ class WorkerState:
             spool=FileCursor.from_dict(raw.get("spool")),
             users_yaml_hash=str(raw.get("users_yaml_hash") or ""),
             users_synced_at=str(raw.get("users_synced_at") or ""),
+            pending=int(raw.get("pending") or 0),
+            spool_size=int(raw.get("spool_size") or 0),
+            sync_lag_ms=float(raw["sync_lag_ms"]) if raw.get("sync_lag_ms") is not None else None,
+            last_error=str(raw.get("last_error") or ""),
         )
 
     def save(self, path: Path) -> None:
@@ -487,6 +525,8 @@ class SyncWorker:
             "last_error": "",
             "users_synced": 0,
             "last_flush_at": "",
+            "sync_lag_ms": None,
+            "spool_size": 0,
         }
 
     # -- sink lifecycle -----------------------------------------------------
@@ -532,7 +572,33 @@ class SyncWorker:
                 self._spool_only.append(record)
         self.state.spool = self.spool_tailer.cursor
         self.stats["records_read"] += added
+        self._refresh_metrics()
         return added
+
+    def _refresh_metrics(self, batch: list[dict[str, Any]] | None = None) -> None:
+        try:
+            spool_size = self.config.spool_path.stat().st_size if self.config.spool_path.is_file() else 0
+        except OSError:
+            spool_size = 0
+        lag_ms = self.stats.get("sync_lag_ms")
+        sample = batch[-1] if batch else (next(iter(self._pending.values()), None))
+        if isinstance(sample, Mapping) and sample.get("ts"):
+            try:
+                ts_val = str(sample["ts"]).replace("Z", "+00:00")
+                parsed = datetime.fromisoformat(ts_val)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                lag_ms = round(max(0.0, (datetime.now(timezone.utc) - parsed).total_seconds() * 1000.0), 1)
+            except ValueError:
+                pass
+        elif not self._pending and batch:
+            lag_ms = 0.0
+        self.stats["spool_size"] = spool_size
+        self.stats["sync_lag_ms"] = lag_ms
+        self.state.pending = len(self._pending)
+        self.state.spool_size = spool_size
+        self.state.sync_lag_ms = lag_ms
+        self.state.last_error = str(self.stats.get("last_error") or "")
 
     # -- pushing ------------------------------------------------------------
     def pending_count(self) -> int:
@@ -590,9 +656,11 @@ class SyncWorker:
         sink.flush()
         self.stats["batches"] += 1
         self.stats["records_pushed"] += len(batch)
+        self.stats["last_error"] = ""
         self.stats["last_flush_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self._last_flush = time.monotonic()
         self._backoff = 0.0
+        self._refresh_metrics(batch)
 
     def flush(self, force: bool = True, max_attempts: int | None = None) -> int:
         """Push pending records. Returns pushed count.
@@ -629,6 +697,8 @@ class SyncWorker:
                 for rid, row in self._pending.items():
                     requeued.setdefault(rid, row)
                 self._pending = requeued
+                self._refresh_metrics()
+                self.state.save(self.config.state_path)
                 if not force or (max_attempts is not None and attempts >= max_attempts):
                     raise
                 time.sleep(self._backoff)
@@ -637,6 +707,7 @@ class SyncWorker:
             if not force:
                 break
         if pushed or self.stats["users_synced"]:
+            self._refresh_metrics()
             self.state.save(self.config.state_path)
         return pushed
 
@@ -749,6 +820,7 @@ def _configure_logging(verbose: bool) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true", help="drain both files once and exit")
+    parser.add_argument("--config", type=Path, default=None, help="path to gateway.yaml")
     parser.add_argument("--events", type=Path, default=None)
     parser.add_argument("--spool", type=Path, default=None)
     parser.add_argument("--state", type=Path, default=None)
@@ -762,7 +834,7 @@ def main(argv: list[str] | None = None) -> int:
     from shared.env import load_env
 
     load_env()
-    config = WorkerConfig.from_env()
+    config = WorkerConfig.from_gateway_config(args.config)
     if args.events:
         config.events_path = args.events
     if args.spool:
@@ -794,8 +866,13 @@ def main(argv: list[str] | None = None) -> int:
         LOG.info("worker: signal %s, draining and stopping", signum)
         worker.stop()
 
-    signal.signal(signal.SIGINT, _handle_signal)
-    signal.signal(signal.SIGTERM, _handle_signal)
+    for name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, _handle_signal)
+            except (ValueError, OSError):
+                pass
     try:
         worker.run_forever()
     finally:

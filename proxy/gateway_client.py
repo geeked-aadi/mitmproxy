@@ -18,6 +18,10 @@ class GatewayUnreachableError(GatewayError):
     """Raised when the gateway cannot be reached, times out, or returns 5xx."""
 
 
+class GatewayNotReadyError(GatewayUnreachableError):
+    """Raised when the gateway is reachable but not ready (HTTP 503)."""
+
+
 class GatewayClient:
     """Async client calling the frozen Gateway HTTP API (127.0.0.1:8787)."""
 
@@ -60,6 +64,42 @@ class GatewayClient:
         except (httpx.HTTPError, TimeoutError, ValueError) as exc:
             raise GatewayUnreachableError(f"GET /health failed: {exc}") from exc
 
+    async def ready(self) -> dict[str, object]:
+        """Call GET /ready and return parsed JSON (with ready=False on HTTP 503)."""
+        try:
+            resp = await asyncio.wait_for(self._get_client().get("/ready"), timeout=min(self.timeout_s, 5.0))
+        except (httpx.HTTPError, TimeoutError) as exc:
+            raise GatewayUnreachableError(f"GET /ready failed: {exc}") from exc
+
+        if resp.status_code == 503:
+            try:
+                data = resp.json()
+                if isinstance(data, dict):
+                    data.setdefault("ready", False)
+                    return data
+            except ValueError:
+                pass
+            return {"ready": False, "status_code": 503}
+        if resp.status_code == 404:
+            raise GatewayError("GET /ready returned 404 (not implemented)")
+        if resp.status_code >= 500:
+            raise GatewayUnreachableError(f"GET /ready returned HTTP {resp.status_code}")
+        if resp.status_code >= 400:
+            raise GatewayError(f"GET /ready rejected ({resp.status_code}): {resp.text}")
+        try:
+            data = resp.json()
+            return data if isinstance(data, dict) else {"ready": bool(data)}
+        except ValueError as exc:
+            raise GatewayError(f"Invalid JSON from /ready: {exc}") from exc
+
+    async def is_ready(self) -> bool:
+        """Return True iff GET /ready succeeds and reports ready=True."""
+        try:
+            data = await self.ready()
+            return bool(data.get("ready", False))
+        except GatewayError:
+            return False
+
     async def scan_prompt(self, req: ScanRequest) -> ScanResponse:
         """Call POST /scan with JSON ScanRequest(kind='prompt')."""
         try:
@@ -74,6 +114,8 @@ class GatewayClient:
         except (httpx.HTTPError, TimeoutError) as exc:
             raise GatewayUnreachableError(f"POST /scan failed: {exc}") from exc
 
+        if resp.status_code == 503:
+            raise GatewayNotReadyError(f"POST /scan returned HTTP 503 (gateway not ready): {resp.text}")
         if resp.status_code >= 500:
             raise GatewayUnreachableError(f"POST /scan returned HTTP {resp.status_code}")
         if resp.status_code >= 400:
@@ -99,6 +141,8 @@ class GatewayClient:
         except (httpx.HTTPError, TimeoutError) as exc:
             raise GatewayUnreachableError(f"POST /scan/file failed: {exc}") from exc
 
+        if resp.status_code == 503:
+            raise GatewayNotReadyError(f"POST /scan/file returned HTTP 503 (gateway not ready): {resp.text}")
         if resp.status_code >= 500:
             raise GatewayUnreachableError(f"POST /scan/file returned HTTP {resp.status_code}")
         if resp.status_code >= 400:

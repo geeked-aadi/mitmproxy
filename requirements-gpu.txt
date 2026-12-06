@@ -1,0 +1,47 @@
+# GPU inference for the Server Edition (NVIDIA RTX A2000 8 GB Laptop / WDDM).
+#
+# This file is *optional* and installed instead of the `onnxruntime` line in
+# requirements-server.txt. The two packages cannot coexist in one environment: install
+# `onnxruntime-gpu` and uninstall plain `onnxruntime` first.
+#
+# Measured working matrix on this host (driver 621.47, CUDA UMD 13.5, sm_86):
+#
+#   onnxruntime-gpu 1.24.1 + CUDA 12.x + cuDNN 9   -> WORKS (CUDAExecutionProvider active)
+#   onnxruntime-gpu 1.32.0 + CUDA 13.x + cuDNN 9   -> needs CUDA 13; the cu13 pip wheels
+#                                                     (nvidia-cublas-cu13 etc.) do not
+#                                                     build on this host, so 1.32 GPU is
+#                                                     not usable here. Keep the CPU build.
+#
+# The CUDA 12 runtime DLLs are shipped as pip wheels so no full toolkit install is
+# needed. `gateway.inference.engine.register_cuda_dll_dirs()` adds their bin/ dirs to the
+# Windows DLL search path at startup. Order matters only in that `onnxruntime-gpu` pulls
+# its own CUDA deps; pinning them explicitly keeps the build reproducible.
+#
+# Install (PyMuPDF pulls CPU `onnxruntime` transitively, so install onnxruntime-gpu
+# afterwards or reinstall with `--no-deps` after installing requirements-server.txt):
+#   pip install -r requirements-server.txt
+#   pip uninstall -y onnxruntime
+#   pip install --no-deps onnxruntime-gpu==1.24.1   # or 1.20.2 with CUDA 12 + cuDNN 9
+#   pip install -r requirements-gpu.txt
+#   python tools/check_gpu.py        # prints providers and a measured CPU-vs-GPU table
+#
+# Note on Python 3.11 + PyTorch cu121:
+#   onnxruntime-gpu==1.20.2 is also verified with CUDA 12.1 + cuDNN 9.x DLLs
+#   (either from the nvidia-*-cu12 wheels below or PyTorch's `torch/lib`),
+#   registered automatically by `gateway.inference.engine.register_cuda_dll_dirs()`.
+
+-r requirements-server.txt
+
+onnxruntime-gpu==1.24.1
+nvidia-cublas-cu12==12.9.1.4
+nvidia-cudnn-cu12==9.17.0.29
+nvidia-cuda-runtime-cu12==12.9.79
+nvidia-cufft-cu12==11.4.1.4
+nvidia-curand-cu12==10.3.10.19
+nvidia-cuda-nvrtc-cu12==12.9.86
+nvidia-nvjitlink-cu12==12.9.86
+
+# fp16 conversion (only needed when inference.fp16 is auto/true). `onnx` pins a
+# compatible protobuf; onnxconverter-common supplies convert_float_to_float16.
+onnx==1.23.2
+onnxconverter-common==1.14.0

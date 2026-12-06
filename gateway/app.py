@@ -1,19 +1,37 @@
-"""FastAPI gateway implementing the frozen HTTP contract (127.0.0.1:8787)."""
+"""FastAPI gateway implementing the frozen HTTP contract (127.0.0.1:8787).
+
+Two execution paths share one HTTP contract:
+
+* **inline** (default, and what the frozen tests exercise): the classifier owned by
+  this process scores Tier 1/2 directly. Constructed by ``GatewayRuntime()`` with no
+  extra arguments.
+* **engine** (Server Edition): a :class:`gateway.detection.DetectionEngine` backed by
+  the process-wide batching :class:`~gateway.inference.service.InferenceService`
+  handles extraction, windowing and Tier 0/1/2. Selected by passing ``engine=``.
+  ``gateway/serve.py`` builds it from ``gateway.yaml``.
+
+Both paths emit the same :class:`~gateway.models.schemas.ScanResponse`, stamp the same
+hash-chained audit record, and enforce the same body/file caps, token and rate limit.
+"""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import threading
 import time
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.responses import JSONResponse
 
 from gateway.audit import BLOCKED_USER_TEXT, AuditLogger
+from gateway.config import DEFAULT_CONFIG_PATH, GatewayConfig, load_config
 from gateway.deberta import DebertaOnnxClassifier
 from gateway.extract.extractor import extract_bytes
 from gateway.extract.normalizer import describe_obfuscation, normalize_text
@@ -36,6 +54,8 @@ from gateway.tier1 import Tier1
 from gateway.tier2 import GREY_ZONE_LOW, ShortPromptStability, Tier2Recheck
 from shared.block_reply import format_structured_block_reply, format_user_blocked_reply
 from shared.env import load_env
+
+DEFAULT_MAX_BODY_BYTES = 1 * 1024 * 1024
 
 
 class RateLimiter:
@@ -62,7 +82,13 @@ class RateLimiter:
 
 
 class GatewayRuntime:
-    """Mutable state and detector instances for a gateway server instance."""
+    """Mutable state and detector instances for a gateway server instance.
+
+    ``engine`` is optional. When supplied it replaces the inline Tier 1/2 path; the
+    routes still honour the same contract. ``config`` is only used to derive caps and
+    the audit sink when explicit arguments are not given, so existing callers that
+    pass individual kwargs behave exactly as before.
+    """
 
     def __init__(
         self,
@@ -76,49 +102,211 @@ class GatewayRuntime:
         spool_path: str | Path | None = None,
         users_path: str | Path | None = None,
         max_file_bytes: int | None = None,
+        max_body_bytes: int | None = None,
         rate_limit_rpm: int | None = None,
         onnx_dir: str | Path | None = None,
         print_terminal: bool = True,
+        config: GatewayConfig | None = None,
+        engine: Any | None = None,
+        heartbeat: Any | None = None,
     ) -> None:
-        self.token = token if token is not None else os.getenv("GATEWAY_TOKEN", "")
-        self.max_file_bytes = (
-            max_file_bytes
-            if max_file_bytes is not None
-            else int(os.getenv("GATEWAY_MAX_FILE_BYTES", str(10 * 1024 * 1024)))
-        )
-        rpm = (
-            rate_limit_rpm
-            if rate_limit_rpm is not None
-            else int(os.getenv("GATEWAY_RATE_LIMIT_RPM", "120"))
-        )
+        self.config = config
+        self.heartbeat = heartbeat
+        audit_cfg = config.audit if config is not None else None
+        server_cfg = config.server if config is not None else None
+
+        if token is not None:
+            self.token = token
+        elif server_cfg is not None and server_cfg.token:
+            self.token = server_cfg.token
+        else:
+            self.token = os.getenv("GATEWAY_TOKEN", "")
+
+        if max_file_bytes is not None:
+            self.max_file_bytes = max_file_bytes
+        elif server_cfg is not None:
+            self.max_file_bytes = server_cfg.max_file_bytes
+        else:
+            self.max_file_bytes = int(os.getenv("GATEWAY_MAX_FILE_BYTES", str(10 * 1024 * 1024)))
+
+        if max_body_bytes is not None:
+            self.max_body_bytes = max_body_bytes
+        elif server_cfg is not None:
+            self.max_body_bytes = server_cfg.max_body_bytes
+        else:
+            self.max_body_bytes = int(os.getenv("GATEWAY_MAX_BODY_BYTES", str(DEFAULT_MAX_BODY_BYTES)))
+
+        if rate_limit_rpm is not None:
+            rpm = rate_limit_rpm
+        elif server_cfg is not None:
+            rpm = server_cfg.rate_limit_rpm
+        else:
+            rpm = int(os.getenv("GATEWAY_RATE_LIMIT_RPM", "120"))
         self.limiter = RateLimiter(rpm)
-        self.policy = PolicyEngine(
-            mode=mode,
-            flag_mode=flag_mode,
-            file_flag_mode=file_flag_mode,
-            short_input_max_tokens=short_input_max_tokens,
-        )
-        self.classifier = DebertaOnnxClassifier(model_dir=onnx_dir)
+
+        self.engine = engine
+        if engine is not None:
+            self.policy = engine.policy
+        else:
+            self.policy = PolicyEngine(
+                mode=mode,
+                flag_mode=flag_mode,
+                file_flag_mode=file_flag_mode,
+                short_input_max_tokens=short_input_max_tokens,
+            )
+
+        self.classifier = engine.classifier if engine is not None else DebertaOnnxClassifier(model_dir=onnx_dir)
         self.tier1 = Tier1(classifier=self.classifier)
-        self.tier2 = Tier2Recheck(classifier=self.classifier)
+        self.tier2 = engine.tier2 if engine is not None else Tier2Recheck(classifier=self.classifier)
+
         self.audit = AuditLogger(
-            events_path=events_path,
-            spool_path=spool_path,
-            users_path=users_path,
+            events_path=events_path
+            if events_path is not None
+            else (audit_cfg.events_file if audit_cfg is not None else None),
+            spool_path=spool_path
+            if spool_path is not None
+            else (audit_cfg.spool_file if audit_cfg is not None else None),
+            users_path=users_path
+            if users_path is not None
+            else (audit_cfg.users_file if audit_cfg is not None else None),
             print_terminal=print_terminal,
+            manifest_path=audit_cfg.manifest_file if audit_cfg is not None else None,
+            fsync=audit_cfg.fsync if audit_cfg is not None else "interval",
+            fsync_interval_ms=audit_cfg.fsync_interval_ms if audit_cfg is not None else 1000,
+            rotate_max_bytes=audit_cfg.rotate_max_bytes if audit_cfg is not None else 64 * 1024 * 1024,
+            rotate_max_records=audit_cfg.rotate_max_records if audit_cfg is not None else 200_000,
+            async_write=audit_cfg.async_write if audit_cfg is not None else False,
+            queue_max=audit_cfg.queue_max if audit_cfg is not None else 10_000,
+            enqueue_timeout_s=audit_cfg.enqueue_timeout_s if audit_cfg is not None else 2.0,
         )
         self._lock = threading.Lock()
         self.cleared_hashes: set[str] = set()
         self.blocked_hashes: set[str] = set()
         self.cleared_file_ids: dict[str, str] = {}
 
+    # -- shared helpers -----------------------------------------------------
+    def cleared_file_refs(self) -> list[str]:
+        with self._lock:
+            return list(self.cleared_file_ids.keys())
+
+    def stats(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"audit": self.audit.stats()}
+        if self.engine is not None:
+            out["detection"] = self.engine.stats()
+        return out
+
+    def close(self) -> None:
+        """Stop background writers. Safe to call more than once."""
+        if self.heartbeat is not None and hasattr(self.heartbeat, "stop"):
+            try:
+                self.heartbeat.stop()
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                pass
+        if self.engine is not None:
+            inference = getattr(self.engine, "inference", None)
+            if inference is not None and hasattr(inference, "stop"):
+                try:
+                    inference.stop()
+                except Exception:  # noqa: BLE001 - shutdown must not raise
+                    pass
+            classifier = getattr(self.engine, "classifier", None)
+            if classifier is not None and hasattr(classifier, "close"):
+                try:
+                    classifier.close()
+                except Exception:  # noqa: BLE001
+                    pass
+        try:
+            self.audit.flush()
+        except Exception:  # noqa: BLE001
+            pass
+        self.audit.close()
+
+
+def _synthetic_text_from_decision(decision: dict[str, Any], *, t0_res: dict[str, Any], scanned: bool, label: str) -> str | None:
+    """Structured synthetic reply for the audit log (shared by both paths)."""
+    if decision["action"] != "synthetic_reply" or decision["verdict"] == "ALLOW":
+        return None
+    tier1 = decision.get("tier1")
+    tier2 = decision.get("tier2")
+    return format_structured_block_reply(
+        verdict=decision["verdict"],
+        reason=decision["reason"],
+        findings=decision.get("findings") or [],
+        inspections=[
+            {
+                "label": label,
+                "verdict": decision["verdict"],
+                "score": decision["score"],
+                "trust": decision["trust"],
+                "mode": decision["mode"],
+                "scanned": scanned,
+                "tier0_hit": bool(t0_res.get("hit")),
+                "tier0_rules": list(t0_res.get("rules") or []),
+                "tier1": round(float(tier1), 4) if isinstance(tier1, (int, float)) else None,
+                "tier2": round(float(tier2), 4) if isinstance(tier2, (int, float)) else None,
+                "signals": decision["signals"],
+            }
+        ],
+    )
+
+
+def _default_runtime_from_env() -> GatewayRuntime:
+    """Build Server Edition runtime when gateway.yaml is configured, else inline runtime."""
+    env_cfg = (
+        os.environ.get("GATEWAY_CONFIG", "").strip()
+        or os.environ.get("GATEWAY_CONFIG_PATH", "").strip()
+    )
+    if env_cfg or DEFAULT_CONFIG_PATH.is_file():
+        from gateway.serve import build_heartbeat, build_runtime
+
+        config = load_config(env_cfg or None, required=True)
+        rt, _ = build_runtime(config)
+        rt.heartbeat = build_heartbeat(rt, config)
+        return rt
+    return GatewayRuntime()
+
 
 def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
     """Create and wire the FastAPI gateway application."""
     load_env()
-    rt = runtime or GatewayRuntime()
-    app = FastAPI(title="Prompt Injection Gateway", version="0.1.0")
+    rt = runtime or _default_runtime_from_env()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        engine = rt.engine
+        if engine is not None:
+            inference = getattr(engine, "inference", None)
+            if inference is not None and hasattr(inference, "start_async"):
+                inference.start_async()
+        if rt.heartbeat is not None and hasattr(rt.heartbeat, "start"):
+            rt.heartbeat.start()
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(rt.close)
+
+    app = FastAPI(title="Prompt Injection Gateway", version="0.1.0", lifespan=lifespan)
     app.state.runtime = rt
+
+    @app.middleware("http")
+    async def _cap_body(request, call_next):
+        # /scan/file has its own (larger) cap applied while streaming; every other route
+        # must respect the JSON body cap so a single request cannot exhaust memory.
+        if request.url.path != "/scan/file":
+            declared = request.headers.get("content-length")
+            if declared and declared.isdigit() and int(declared) > rt.max_body_bytes:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": f"Request body exceeds {rt.max_body_bytes} byte cap"},
+                )
+            if not declared and request.method in ("POST", "PUT", "PATCH"):
+                body = await request.body()
+                if len(body) > rt.max_body_bytes:
+                    return JSONResponse(
+                        status_code=413,
+                        content={"detail": f"Request body exceeds {rt.max_body_bytes} byte cap"},
+                    )
+        return await call_next(request)
 
     def _check_token(x_gateway_token: str | None = Header(default=None, alias="X-Gateway-Token")) -> None:
         if rt.token and x_gateway_token != rt.token:
@@ -139,6 +327,57 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             "short_input_max_tokens": rt.policy.short_input_max_tokens,
             "tier1": rt.tier1.guard_status,
             "onnx_loaded": rt.classifier.is_onnx_loaded,
+        }
+
+    @app.get("/ready")
+    def ready() -> JSONResponse:
+        """Readiness for the load balancer / panel: is inference actually able to serve?"""
+        engine = rt.engine
+        if engine is None:
+            body: dict[str, Any] = {
+                "ready": bool(rt.classifier.is_onnx_loaded),
+                "path": "inline",
+                "onnx_loaded": rt.classifier.is_onnx_loaded,
+            }
+            return JSONResponse(status_code=200 if body["ready"] else 503, content=body)
+        inference = getattr(engine, "inference", None)
+        info = inference.info() if inference is not None and hasattr(inference, "info") else {}
+        is_ready = bool(inference.ready()) if inference is not None and hasattr(inference, "ready") else False
+        body = {
+            "ready": is_ready,
+            "path": "engine",
+            "provider": info.get("provider"),
+            "fp16": info.get("fp16"),
+            "degraded": bool(info.get("degraded")),
+            "fallback_reason": info.get("fallback_reason") or "",
+            "model_version": info.get("model_version"),
+            "queue_depth": info.get("queue_depth"),
+            "queue_max": info.get("queue_max"),
+            "uptime_s": info.get("uptime_s"),
+        }
+        return JSONResponse(status_code=200 if is_ready else 503, content=body)
+
+    @app.get("/stats", dependencies=[Depends(_check_token)])
+    def stats() -> dict[str, Any]:
+        return rt.stats()
+
+    @app.get("/clients/last_seen", dependencies=[Depends(_check_token)])
+    def clients_last_seen(ip: str | None = None, device: str | None = None) -> dict[str, Any]:
+        """Return whether a client IP or device_id was recently seen by the gateway."""
+        tracker: dict[str, dict[str, Any]] = getattr(app.state, "client_last_seen", {})
+        entry: dict[str, Any] | None = None
+        if device:
+            entry = tracker.get(f"device:{device}")
+        if entry is None and ip:
+            entry = tracker.get(f"ip:{ip}")
+        if entry is None:
+            return {"seen": False, "seconds_ago": None, "user": None, "host": None}
+        seconds_ago = max(0, int(time.time() - float(entry.get("ts", 0.0))))
+        return {
+            "seen": True,
+            "seconds_ago": seconds_ago,
+            "user": entry.get("user"),
+            "host": entry.get("host"),
         }
 
     def _enrich_scan_evidence(
@@ -203,43 +442,92 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
 
         return top_seg, flagged_excerpt, obfuscation_notes
 
-    def _build_synthetic_audit_text(
-        *,
-        decision: dict[str, Any],
-        t0_res: dict[str, Any],
-        t1_score: float | None,
-        t2_score: float | None,
-        scanned: bool,
-        label: str,
-    ) -> str | None:
-        if decision["action"] != "synthetic_reply" or decision["verdict"] == "ALLOW":
-            return None
-        return format_structured_block_reply(
-            verdict=decision["verdict"],
-            reason=decision["reason"],
-            findings=decision.get("findings") or [],
-            inspections=[
-                {
-                    "label": label,
-                    "verdict": decision["verdict"],
-                    "score": decision["score"],
-                    "trust": decision["trust"],
-                    "mode": decision["mode"],
-                    "scanned": scanned,
-                    "tier0_hit": bool(t0_res.get("hit")),
-                    "tier0_rules": list(t0_res.get("rules") or []),
-                    "tier1": round(t1_score, 4) if t1_score is not None else None,
-                    "tier2": round(t2_score, 4) if t2_score is not None else None,
-                    "signals": decision["signals"],
-                }
-            ],
+    # -- engine path --------------------------------------------------------
+    def _engine_scan_response(result: Any, *, file_meta: dict[str, Any] | None, req: ScanRequest) -> ScanResponse:
+        detail = getattr(result, "tier1_detail", None)
+        detail_dict = detail.model_dump() if hasattr(detail, "model_dump") else (dict(detail) if isinstance(detail, dict) else None)
+        decision = {
+            "verdict": result.verdict,
+            "action": result.action,
+            "reason": result.reason,
+            "score": result.score,
+            "trust": result.trust,
+            "mode": result.mode,
+            "signals": [s.model_dump() if hasattr(s, "model_dump") else dict(s) for s in result.signals],
+            "findings": [f.model_dump() if hasattr(f, "model_dump") else dict(f) for f in result.findings],
+            "tier1": result.tier1,
+            "tier2": result.tier2,
+            "bad_credit": result.bad_credit,
+            "bad_credit_delta": result.bad_credit_delta,
+        }
+        t0_res = result.tier0.model_dump() if hasattr(result.tier0, "model_dump") else dict(result.tier0)
+        synthetic = _synthetic_text_from_decision(
+            decision,
+            t0_res=t0_res,
+            scanned=bool(result.scanned),
+            label=f"File {req.file.name}" if req.kind == "file" and req.file else "Prompt inspection",
+        )
+        raw_excerpt = None
+        if req.kind == "prompt" and req.prompt is not None:
+            raw_excerpt = req.prompt.text
+        stamped = rt.audit.log_request(
+            request_id=req.request_id,
+            ts=req.ts,
+            client_ip=req.client_ip,
+            host=req.host,
+            site=req.site,
+            kind=req.kind,
+            file_meta=file_meta,
+            mode=result.mode,
+            score=result.score,
+            trust=result.trust,
+            tier0=t0_res,
+            tier1=result.tier1,
+            tier2=result.tier2,
+            signals=decision["signals"],
+            verdict=result.verdict,
+            action=result.action,
+            latency_ms=result.latency_ms,
+            reason=result.reason,
+            bad_credit=result.bad_credit,
+            bad_credit_delta=result.bad_credit_delta,
+            raw_excerpt=raw_excerpt,
+            synthetic_text=synthetic,
+            flags=list(result.flags),
+            degraded=bool(result.degraded),
+            partially_scanned=bool(result.partially_scanned),
+            tier1_detail=detail_dict,
+        )
+        return ScanResponse(
+            request_id=result.request_id,
+            verdict=result.verdict,
+            action=result.action,
+            reason=result.reason,
+            score=result.score,
+            trust=result.trust,
+            mode=result.mode,
+            scanned=result.scanned,
+            tier0=Tier0(
+                hit=bool(result.tier0.hit),
+                rules=list(result.tier0.rules),
+                matches=list(result.tier0.matches),
+            ),
+            tier1=result.tier1,
+            tier2=result.tier2,
+            signals=[Signal(**s) for s in decision["signals"]],
+            findings=[DetectionFinding(**f) for f in decision["findings"]],
+            latency_ms=result.latency_ms,
+            bad_credit=result.bad_credit,
+            bad_credit_delta=result.bad_credit_delta,
+            audit_hash=stamped["audit_hash"],
+            flags=list(result.flags),
+            degraded=bool(result.degraded),
+            partially_scanned=bool(result.partially_scanned),
+            tier1_detail=detail_dict,
         )
 
-    @app.post("/scan", response_model=ScanResponse, dependencies=[Depends(_check_token)])
-    def scan_prompt(req: ScanRequest) -> ScanResponse:
-        if req.kind != "prompt" or req.prompt is None:
-            raise HTTPException(status_code=400, detail="POST /scan requires kind='prompt' and prompt payload")
-        _check_rate(req.client_ip)
+    # -- inline prompt path (frozen behaviour) ------------------------------
+    def _scan_prompt_inline(req: ScanRequest) -> ScanResponse:
         t_start = time.perf_counter()
 
         history_parts = [item.text for item in req.prompt.history if item.text]
@@ -331,11 +619,9 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             has_history_signal=has_history_signal,
         )
         latency_ms = (time.perf_counter() - t_start) * 1000.0
-        synthetic_text = _build_synthetic_audit_text(
-            decision=decision,
+        synthetic_text = _synthetic_text_from_decision(
+            {**decision, "tier1": float(t1_score), "tier2": t2_score},
             t0_res=t0_res,
-            t1_score=float(t1_score),
-            t2_score=t2_score,
             scanned=True,
             label="Prompt inspection",
         )
@@ -387,24 +673,9 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             audit_hash=stamped["audit_hash"],
         )
 
-    @app.post("/scan/file", response_model=ScanResponse, dependencies=[Depends(_check_token)])
-    async def scan_file(
-        meta: str = Form(...),
-        data: UploadFile = File(...),
-    ) -> ScanResponse:
-        try:
-            req = ScanRequest.model_validate_json(meta)
-        except Exception as exc:
-            raise HTTPException(status_code=422, detail=f"Invalid meta JSON: {exc}") from exc
-        if req.kind != "file" or req.file is None:
-            raise HTTPException(status_code=400, detail="POST /scan/file requires kind='file' and file metadata")
-        _check_rate(req.client_ip)
-
+    # -- inline file path (frozen behaviour) --------------------------------
+    def _scan_file_inline(req: ScanRequest, raw_bytes: bytes) -> ScanResponse:
         t_start = time.perf_counter()
-        raw_bytes = await data.read()
-        if len(raw_bytes) > rt.max_file_bytes:
-            raise HTTPException(status_code=413, detail="Uploaded file exceeds gateway size cap")
-
         computed_sha = hashlib.sha256(raw_bytes).hexdigest()
         file_meta_dict = req.file.model_dump()
         file_meta_dict["size"] = len(raw_bytes)
@@ -475,11 +746,9 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
                 rt.blocked_hashes.discard(computed_sha)
 
         latency_ms = (time.perf_counter() - t_start) * 1000.0
-        synthetic_text = _build_synthetic_audit_text(
-            decision=decision,
+        synthetic_text = _synthetic_text_from_decision(
+            {**decision, "tier1": t1_score, "tier2": t2_score},
             t0_res=t0_res,
-            t1_score=t1_score,
-            t2_score=t2_score,
             scanned=extracted.scanned,
             label=f"File {req.file.name}",
         )
@@ -530,6 +799,68 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             bad_credit_delta=decision["bad_credit_delta"],
             audit_hash=stamped["audit_hash"],
         )
+
+    def _require_ready() -> None:
+        if rt.engine is None:
+            return
+        inference = getattr(rt.engine, "inference", None)
+        if inference is not None and hasattr(inference, "ready") and not inference.ready():
+            raise HTTPException(status_code=503, detail="Gateway inference service not ready")
+
+    # -- routes -------------------------------------------------------------
+    @app.post("/scan", response_model=ScanResponse, dependencies=[Depends(_check_token)])
+    async def scan_prompt(req: ScanRequest) -> ScanResponse:
+        if req.kind != "prompt" or req.prompt is None:
+            raise HTTPException(status_code=400, detail="POST /scan requires kind='prompt' and prompt payload")
+        _require_ready()
+        _check_rate(req.client_ip)
+        if rt.engine is not None:
+            result = await rt.engine.scan(req, cleared_file_refs=rt.cleared_file_refs())
+            return _engine_scan_response(result, file_meta=None, req=req)
+        return await asyncio.to_thread(_scan_prompt_inline, req)
+
+    @app.post("/scan/file", response_model=ScanResponse, dependencies=[Depends(_check_token)])
+    async def scan_file(
+        meta: str = Form(...),
+        data: UploadFile = File(...),
+    ) -> ScanResponse:
+        try:
+            req = ScanRequest.model_validate_json(meta)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid meta JSON: {exc}") from exc
+        if req.kind != "file" or req.file is None:
+            raise HTTPException(status_code=400, detail="POST /scan/file requires kind='file' and file metadata")
+        _require_ready()
+        _check_rate(req.client_ip)
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = await data.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > rt.max_file_bytes:
+                raise HTTPException(status_code=413, detail="Uploaded file exceeds gateway size cap")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+
+        if rt.engine is not None:
+            result = await rt.engine.scan(req, content=raw_bytes, cleared_file_refs=rt.cleared_file_refs())
+            file_meta = req.file.model_dump()
+            file_meta["size"] = len(raw_bytes)
+            file_meta["sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+            sha = file_meta["sha256"]
+            with rt._lock:
+                if result.verdict == "BLOCK" or (result.verdict == "FLAG" and result.action == "403"):
+                    rt.blocked_hashes.add(sha)
+                    rt.cleared_hashes.discard(sha)
+                else:
+                    rt.cleared_hashes.add(sha)
+                    rt.blocked_hashes.discard(sha)
+            return _engine_scan_response(result, file_meta=file_meta, req=req)
+
+        return await asyncio.to_thread(_scan_file_inline, req, raw_bytes)
 
     @app.post("/files/link", dependencies=[Depends(_check_token)])
     def link_file(payload: FileLink) -> dict[str, str]:

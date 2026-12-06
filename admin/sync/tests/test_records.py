@@ -46,9 +46,20 @@ def base(**overrides: object) -> dict:
 
 
 def test_request_row_covers_every_column() -> None:
-    row = request_row(base())
+    row = request_row(
+        base(
+            flags=["classifier_unstable", "short_input_gated"],
+            degraded=True,
+            partially_scanned=True,
+            tier1_detail={"segments": [{"segment": "prompt"}], "stable": False, "variants": []},
+        )
+    )
     assert set(row) == set(REQUEST_COLUMNS)
     assert row["request_id"] == "req-1"
+    assert row["flags"] == ["classifier_unstable", "short_input_gated"]
+    assert row["degraded"] is True
+    assert row["partially_scanned"] is True
+    assert row["tier1_detail"]["stable"] is False
 
 
 def test_allowed_row_drops_content_even_if_producer_leaks_it() -> None:

@@ -1,0 +1,72 @@
+# Agent A (Edge/Host) section for config/gateway.yaml
+# B owns the gateway.yaml loader; merge this `proxy:` section into config/gateway.yaml
+# and config/gateway.example.yaml. Secrets (GATEWAY_TOKEN, SUPABASE_SERVICE_KEY) stay
+# in environment variables or ACL-restricted files under C:\ProgramData\llmgw\secrets\.
+
+proxy:
+  # Must be the server's LAN IP (never 0.0.0.0) in production.
+  listen_host: "192.168.1.10"
+  listen_port: 8080
+
+  # Protected CA directory with restricted ACLs (Administrators, SYSTEM, llmgw-svc only).
+  confdir: "C:\\ProgramData\\llmgw\\ca"
+
+  # Set to 0 in production so no headers, cookies, URLs, or bodies are printed by mitmdump.
+  flow_detail: 0
+
+  # Loopback gateway endpoint.
+  gateway_url: "http://127.0.0.1:8787"
+  gateway_timeout_s: 10.0
+  ready_poll_interval_s: 1.0
+  ready_timeout_s: 120.0
+
+  # Fail policies: closed for uploads (deferred fault), open for plain prompts.
+  fail_policy_uploads: "closed"
+  fail_policy_prompts: "open"
+  max_body_bytes: 52428800
+
+  # Local proxy spool when gateway is down (flushed to POST /event on recovery).
+  spool_path: "C:\\ProgramData\\llmgw\\data\\audit\\proxy_spool.jsonl"
+
+  # Allowlisted LLM hosts (decrypted by mitmdump and routed via proxy.pac).
+  hosts:
+    api.openai.com: api
+    api.anthropic.com: api
+    generativelanguage.googleapis.com: api
+    api.deepseek.com: api
+    chat.deepseek.com: api
+    api.moonshot.cn: api
+    api.moonshot.ai: api
+    kimi.moonshot.cn: api
+    www.kimi.com: api
+    kimi.com: api
+    chatgpt.com: chatgpt
+    chat.openai.com: chatgpt
+    claude.ai: claude
+    gemini.google.com: gemini
+    content-push.sandbox.google.com: gemini
+    push.clients6.google.com: gemini
+
+  # Additional upload/storage hosts needed for multi-step presigned uploads (routed via proxy.pac).
+  storage_hosts:
+    - "files.oaiusercontent.com"
+    - "content-push.sandbox.google.com"
+    - "push.clients6.google.com"
+
+  # Tiny static PAC & public CA cert server (bound to LAN IP, serves public/ only).
+  pac:
+    host: "192.168.1.10"
+    port: 8088
+    public_dir: "C:\\ProgramData\\llmgw\\public"
+
+  # Optional WireGuard server mode (mitmproxy built-in WireGuard listener).
+  wireguard:
+    enabled: false
+    port: 51820
+    conf_path: "C:\\ProgramData\\llmgw\\ca\\wireguard.conf"
+    peers_path: "C:\\ProgramData\\llmgw\\config\\wireguard_peers.yaml"
+    drop_udp_443: true
+
+secrets:
+  gateway_token_file: "C:\\ProgramData\\llmgw\\secrets\\gateway_token.txt"
+  supabase_service_key_file: "C:\\ProgramData\\llmgw\\secrets\\supabase_service_key.txt"

@@ -13,6 +13,8 @@ hosts:
   kimi.moonshot.cn: api
   www.kimi.com: api
   kimi.com: api
+  www.kimi.ai: api
+  kimi.ai: api
   chatgpt.com: chatgpt
   chat.openai.com: chatgpt
   claude.ai: claude

@@ -25,6 +25,8 @@ MIGRATION_FILES = (
     "0002_rls.sql",
     "0003_realtime.sql",
     "0004_sync.sql",
+    "0005_credit_compensation.sql",
+    "0006_server_edition.sql",
 )
 
 

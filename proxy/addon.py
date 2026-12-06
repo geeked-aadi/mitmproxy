@@ -14,7 +14,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from mitmproxy import http, tls  # noqa: E402
+from mitmproxy import ctx, http, tls  # noqa: E402
+from mitmproxy.proxy import layers  # noqa: E402
 
 from proxy.adapters.base import (  # noqa: E402
     SiteAdapter,
@@ -30,7 +31,12 @@ from proxy.adapters.registry import AdapterRegistry  # noqa: E402
 from proxy.blocklist import BlockListProtocol, build_blocklist_client, extract_block_reason  # noqa: E402
 from proxy.body import decode_request_body  # noqa: E402
 from proxy.config import ProxyConfig, infer_site_for_host  # noqa: E402
-from proxy.gateway_client import GatewayClient, GatewayError, GatewayUnreachableError  # noqa: E402
+from proxy.gateway_client import (  # noqa: E402
+    GatewayClient,
+    GatewayError,
+    GatewayNotReadyError,
+    GatewayUnreachableError,
+)
 from proxy.models import (  # noqa: E402
     BLOCKED_USER_TEXT,
     FileFault,
@@ -44,7 +50,9 @@ from proxy.models import (  # noqa: E402
     format_flagged_reply,
     new_request_id,
 )
+from proxy.spool import ProxyEventSpool  # noqa: E402
 from proxy.state import ConversationState, PendingUpload, PresignedUpload  # noqa: E402
+from proxy.wireguard import PeerUserMap  # noqa: E402
 
 logger = logging.getLogger("proxy.addon")
 # Keep background blocklist polls from flooding mitmproxy's terminal log.
@@ -215,6 +223,8 @@ class PromptInjectionAddon:
         registry: AdapterRegistry | None = None,
         state: ConversationState | None = None,
         blocklist: BlockListProtocol | None = None,
+        spool: ProxyEventSpool | None = None,
+        wg_peers: PeerUserMap | None = None,
     ) -> None:
         self.config = config or ProxyConfig.from_env()
         self.gateway = gateway or GatewayClient(
@@ -225,6 +235,9 @@ class PromptInjectionAddon:
         self.registry = registry or AdapterRegistry()
         self.state = state or ConversationState()
         self._blocklist = blocklist
+        self.spool = spool or ProxyEventSpool(self.config.spool_path)
+        self.wg_peers = wg_peers or PeerUserMap(self.config.wireguard_peers_path)
+        self._has_spooled = self.spool.path.is_file()
 
     def _get_blocklist(self) -> BlockListProtocol:
         if self._blocklist is None:
@@ -235,13 +248,84 @@ class PromptInjectionAddon:
             )
         return self._blocklist
 
+    def resolve_client_user(self, client_ip: str) -> str | None:
+        """Resolve username for client_ip via WireGuard peer map first, then blocklist/users.yaml."""
+        wg_user = self.wg_peers.user_for(client_ip)
+        if wg_user:
+            return wg_user
+        return self._get_blocklist().user_for(client_ip)
+
+    async def _flush_spool_if_needed(self) -> None:
+        if not self._has_spooled:
+            return
+        sent = await self.spool.flush(self.gateway)
+        if sent or not self.spool.path.is_file():
+            self._has_spooled = self.spool.count() > 0
+
+    async def _emit_event(self, event: ProxyEvent) -> None:
+        """Send ProxyEvent to POST /event; spool locally if gateway is unreachable."""
+        delivered = await self.gateway.post_event(event)
+        if delivered:
+            await self._flush_spool_if_needed()
+            return
+        self.spool.append(event, reason=event.reason)
+        self._has_spooled = True
+
+    @staticmethod
+    def _ensure_mitm_allow_host(host: str) -> None:
+        """Dynamically add a discovered presigned storage host to mitmproxy allow_hosts if active."""
+        clean = host.lower().split(":")[0].strip()
+        if not clean:
+            return
+        try:
+            opts = getattr(ctx, "options", None)
+            if opts is None:
+                return
+            current = list(getattr(opts, "allow_hosts", ()) or ())
+            if not current:
+                return
+            pattern = rf"^{re.escape(clean)}(?::\d+)?$"
+            if pattern not in current:
+                opts.allow_hosts = [*current, pattern]
+        except Exception:
+            pass
+
     def running(self) -> None:
-        """Start blocklist client when mitmdump starts."""
+        """Start blocklist client and WireGuard peer map when mitmdump starts."""
         self._get_blocklist()
+        self.wg_peers.reload()
 
     async def done(self) -> None:
         """Close gateway HTTP client on shutdown."""
         await self.gateway.aclose()
+
+    def next_layer(self, nextlayer: Any) -> None:
+        """In WireGuard mode, keep UDP 443 out of QUIC so browsers fall back to TCP."""
+        if not (self.config.wireguard_enabled and self.config.wireguard_drop_udp_443):
+            return
+        if getattr(nextlayer, "layer", None) is not None:
+            return
+        context = getattr(nextlayer, "context", None)
+        if context is None:
+            return
+        client = getattr(context, "client", None)
+        server = getattr(context, "server", None)
+        addr = getattr(server, "address", None)
+        if (
+            getattr(client, "transport_protocol", None) == "udp"
+            and isinstance(addr, tuple)
+            and len(addr) >= 2
+            and addr[1] == 443
+        ):
+            nextlayer.layer = layers.UDPLayer(context)
+
+    def udp_start(self, flow: Any) -> None:
+        """Drop UDP port 443 in WireGuard mode so browsers fall back to TCP."""
+        if not (self.config.wireguard_enabled and self.config.wireguard_drop_udp_443):
+            return
+        addr = getattr(getattr(flow, "server_conn", None), "address", None)
+        if isinstance(addr, tuple) and len(addr) >= 2 and addr[1] == 443:
+            flow.kill()
 
     def tls_clienthello(self, data: tls.ClientHelloData) -> None:
         """Restrict local CA TLS interception to allowlisted and active presigned-upload hosts."""
@@ -268,6 +352,25 @@ class PromptInjectionAddon:
                         flow.response = _plain_403("Request body exceeds maximum allowed size")
             except ValueError:
                 pass
+
+    def responseheaders(self, flow: http.HTTPFlow) -> None:
+        """Enable response streaming for allowed SSE replies without waiting for completion."""
+        if flow.response is None or flow.response.status_code >= 400:
+            return
+        host = flow.request.pretty_host
+        is_presigned = self.state.is_presigned_host(host)
+        if not (self.config.is_host_allowed(host) or is_presigned):
+            return
+        if (
+            "proxy_goog_upload_start" in flow.metadata
+            or "chatgpt_presign_meta" in flow.metadata
+            or "kimi_presign_meta" in flow.metadata
+            or self.state.has_pending_uploads(flow.id)
+        ):
+            return
+        ct = flow.response.headers.get("content-type", "").lower()
+        if "text/event-stream" in ct:
+            flow.response.stream = True
 
     def _upload_chunk_key_path(self, flow: http.HTTPFlow, path: str) -> str:
         upload_id = flow.request.query.get("upload_id") or flow.request.query.get("uploadId") or ""
@@ -393,6 +496,10 @@ class PromptInjectionAddon:
         host = flow.request.pretty_host.lower()
         path = request_path(flow)
 
+        if path == "/__proxy_health" and host in ("127.0.0.1", "localhost", self.config.listen_host.lower()):
+            flow.response = make_json_response({"status": "ok", "proxy": True})
+            return
+
         if flow.request.method.upper() in ("PUT", "POST"):
             presigned = self.state.get_presigned_upload(host, path)
             if presigned is not None:
@@ -456,6 +563,8 @@ class PromptInjectionAddon:
                 flow.metadata["kimi_presign_meta"] = KimiAdapter.extract_presign_request_meta(flow)
                 return
             if DeepSeekAdapter.is_benign_control(flow):
+                return
+            if KimiAdapter.is_benign_control(flow):
                 return
             if not _is_actionable_unrecognised(flow):
                 return
@@ -541,7 +650,11 @@ class PromptInjectionAddon:
                     client_ip=client_ip,
                     host=host,
                     site=site,
+                    flow=flow,
+                    adapter=adapter,
                 )
+                if pending is None:
+                    return
                 pending_uploads.append(pending)
                 continue
 
@@ -712,7 +825,11 @@ class PromptInjectionAddon:
                 host=host,
                 site=site,
                 presigned_file_id=presigned.file_id,
+                flow=flow,
+                adapter=adapter,
             )
+            if pending is None:
+                return
             pending_uploads.append(pending)
 
         if pending_uploads:
@@ -758,6 +875,7 @@ class PromptInjectionAddon:
             uploads = ChatGPTAdapter.extract_presigned_uploads(flow, presign_meta)
             for upload in uploads:
                 self.state.register_presigned_upload(upload)
+                self._ensure_mitm_allow_host(upload.host)
 
             candidate_ids = ChatGPTAdapter().extract_upload_file_ids(flow)
             req_fid = presign_meta.get("file_id")
@@ -783,6 +901,7 @@ class PromptInjectionAddon:
             kimi_uploads = KimiAdapter.extract_presigned_uploads(flow, kimi_meta)
             for upload in kimi_uploads:
                 self.state.register_presigned_upload(upload)
+                self._ensure_mitm_allow_host(upload.host)
 
             candidate_ids = KimiAdapter().extract_upload_file_ids(flow)
             req_fid = kimi_meta.get("file_id")
@@ -895,7 +1014,7 @@ class PromptInjectionAddon:
                 fault=fault,
             ),
         )
-        await self.gateway.post_event(
+        await self._emit_event(
             ProxyEvent(
                 request_id=req_id,
                 client_ip=client_ip,
@@ -953,7 +1072,7 @@ class PromptInjectionAddon:
                 fault=fault,
             ),
         )
-        await self.gateway.post_event(
+        await self._emit_event(
             ProxyEvent(
                 request_id=req_id,
                 client_ip=client_ip,
@@ -966,6 +1085,79 @@ class PromptInjectionAddon:
             )
         )
 
+    async def _upload_gateway_failure(
+        self,
+        *,
+        flow: http.HTTPFlow | None,
+        adapter: SiteAdapter | None,
+        item: ParsedRequest,
+        client_ip: str,
+        host: str,
+        site: str,
+        reason: str,
+        presigned_file_id: str | None,
+    ) -> PendingUpload | None:
+        """Apply upload fail policy. Closed answers 4xx and does not forward the bytes."""
+        meta = item.scan_request.file
+        sha256 = meta.sha256 if meta is not None else ""
+        file_name = meta.name if meta is not None else "upload.bin"
+        mime = meta.mime if meta is not None else "application/octet-stream"
+        size = meta.size if meta is not None else len(item.raw_bytes or b"")
+        req_id = item.scan_request.request_id
+
+        if self.config.fail_policy_uploads == "closed" and flow is not None:
+            await self._apply_fail_policy(
+                flow=flow,
+                adapter=adapter,
+                client_ip=client_ip,
+                host=host,
+                site=site,
+                is_upload=True,
+                reason=reason,
+                request_id=req_id,
+            )
+            return None
+
+        fault = FileFault(
+            file_name=file_name,
+            mime=mime,
+            size=size,
+            sha256=sha256,
+            file_id=presigned_file_id,
+            request_id=req_id,
+            verdict="BLOCK",
+            reason=reason,
+            score=1.0,
+            trust=0.3,
+            mode="ENFORCE",
+            scanned=False,
+        )
+        await self._emit_event(
+            ProxyEvent(
+                request_id=req_id,
+                client_ip=client_ip,
+                host=host,
+                site=site,
+                kind="file",
+                verdict="BLOCK",
+                action="forward",
+                reason=reason,
+            )
+        )
+        if sha256:
+            self.state.record_hash_fault(sha256, fault)
+        if presigned_file_id:
+            self.state.record_file_fault(presigned_file_id, fault)
+        return PendingUpload(
+            request_id=req_id,
+            sha256=sha256,
+            site=site,
+            client_ip=client_ip,
+            host=host,
+            file_id=presigned_file_id,
+            fault=fault,
+        )
+
     async def _scan_upload_item(
         self,
         *,
@@ -974,75 +1166,59 @@ class PromptInjectionAddon:
         host: str,
         site: str,
         presigned_file_id: str | None = None,
-    ) -> PendingUpload:
-        """Scan an uploaded file via /scan/file without blocking the upload response."""
+        flow: http.HTTPFlow | None = None,
+        adapter: SiteAdapter | None = None,
+    ) -> PendingUpload | None:
+        """Scan an uploaded file via /scan/file.
+
+        Returns None when fail-closed policy already answered the flow.
+        A policy BLOCK verdict is recorded and the upload is still forwarded so
+        the site can issue a file id; the prompt that references it is blocked.
+        Gateway down, not ready, and timeout follow fail_policy_uploads (closed
+        by default) and are not forwarded.
+        """
         meta = item.scan_request.file
         sha256 = meta.sha256 if meta is not None else ""
-        file_name = meta.name if meta is not None else "upload.bin"
-        mime = meta.mime if meta is not None else "application/octet-stream"
-        size = meta.size if meta is not None else len(item.raw_bytes or b"")
         req_id = item.scan_request.request_id
 
         fault: FileFault | None = None
         try:
             resp = await self.gateway.scan_file(item.scan_request, item.raw_bytes or b"")
+            await self._flush_spool_if_needed()
             if resp.action not in ("forward", "warn_forward"):
                 fault = FileFault.from_scan_response(item, resp, file_id=presigned_file_id)
-        except GatewayUnreachableError as exc:
-            reason = f"unscanned: gateway_unreachable ({exc})"
-            fault = FileFault(
-                file_name=file_name,
-                mime=mime,
-                size=size,
-                sha256=sha256,
-                file_id=presigned_file_id,
-                request_id=req_id,
-                verdict="BLOCK",
-                reason=reason,
-                score=1.0,
-                trust=0.3,
-                mode="ENFORCE",
-                scanned=False,
+        except GatewayNotReadyError as exc:
+            return await self._upload_gateway_failure(
+                flow=flow,
+                adapter=adapter,
+                item=item,
+                client_ip=client_ip,
+                host=host,
+                site=site,
+                reason=f"unscanned: gateway_not_ready ({exc})",
+                presigned_file_id=presigned_file_id,
             )
-            await self.gateway.post_event(
-                ProxyEvent(
-                    request_id=req_id,
-                    client_ip=client_ip,
-                    host=host,
-                    site=site,
-                    kind="file",
-                    verdict="BLOCK",
-                    action="forward",
-                    reason=reason,
-                )
+        except GatewayUnreachableError as exc:
+            return await self._upload_gateway_failure(
+                flow=flow,
+                adapter=adapter,
+                item=item,
+                client_ip=client_ip,
+                host=host,
+                site=site,
+                reason=f"unscanned: gateway_unreachable ({exc})",
+                presigned_file_id=presigned_file_id,
             )
         except GatewayError as exc:
-            reason = f"unscanned: gateway_error ({exc})"
-            fault = FileFault(
-                file_name=file_name,
-                mime=mime,
-                size=size,
-                sha256=sha256,
-                file_id=presigned_file_id,
-                request_id=req_id,
-                verdict="BLOCK",
-                reason=reason,
-                score=1.0,
-                trust=0.3,
-                mode="ENFORCE",
-                scanned=False,
-            )
-            await self.gateway.post_event(
-                ProxyEvent(
-                    request_id=req_id,
-                    client_ip=client_ip,
-                    host=host,
-                    site=site,
-                    kind="file",
-                    verdict="BLOCK",
-                    action="forward",
-                    reason=reason,
-                )
+            return await self._upload_gateway_failure(
+                flow=flow,
+                adapter=adapter,
+                item=item,
+                client_ip=client_ip,
+                host=host,
+                site=site,
+                reason=f"unscanned: gateway_error ({exc})",
+                presigned_file_id=presigned_file_id,
             )
 
         if fault is not None:
@@ -1103,7 +1279,11 @@ class PromptInjectionAddon:
         site: str,
     ) -> ScanResponse | None:
         try:
-            return await self.gateway.scan_prompt(item.scan_request)
+            resp = await self.gateway.scan_prompt(item.scan_request)
+            await self._flush_spool_if_needed()
+            return resp
+        except GatewayNotReadyError as exc:
+            reason = f"unscanned: gateway_not_ready ({exc})"
         except GatewayUnreachableError as exc:
             reason = f"unscanned: gateway_unreachable ({exc})"
         except GatewayError as exc:
@@ -1163,7 +1343,7 @@ class PromptInjectionAddon:
 
         if synthetic is None:
             flow.response = _plain_403(directive.render_text())
-            await self.gateway.post_event(
+            await self._emit_event(
                 ProxyEvent(
                     request_id=request_id,
                     client_ip=client_ip,
@@ -1330,7 +1510,7 @@ class PromptInjectionAddon:
         if skip_synthetic:
             return
 
-        await self.gateway.post_event(
+        await self._emit_event(
             ProxyEvent(
                 request_id=req_id,
                 client_ip=client_ip,
@@ -1373,7 +1553,7 @@ class PromptInjectionAddon:
             if resp is None:
                 resp = _plain_403(format_flagged_reply(reason))
             flow.response = resp
-            await self.gateway.post_event(
+            await self._emit_event(
                 ProxyEvent(
                     request_id=req_id,
                     client_ip=client_ip,
@@ -1388,7 +1568,7 @@ class PromptInjectionAddon:
             return
 
         # Fail-open: forward untouched and record unscanned event
-        await self.gateway.post_event(
+        await self._emit_event(
             ProxyEvent(
                 request_id=req_id,
                 client_ip=client_ip,

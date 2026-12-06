@@ -192,3 +192,20 @@ def test_verify_file_missing_is_empty_chain(tmp_path: Path) -> None:
 def test_non_serialisable_record_raises() -> None:
     with pytest.raises(ChainError):
         compute_audit_hash(GENESIS_HASH, {"request_id": "x", "bad": {1, 2}})
+
+
+def test_hash_identical_regardless_of_platform_newline_translation(tmp_path: Path) -> None:
+    r1 = stamp_record(GENESIS_HASH, record("req-lf"))
+    r2 = stamp_record(r1["audit_hash"], record("req-crlf", reason="line1\nline2"))
+
+    lf_path = tmp_path / "events_lf.jsonl"
+    crlf_path = tmp_path / "events_crlf.jsonl"
+    payload = "\n".join(json.dumps(r, ensure_ascii=False) for r in (r1, r2)) + "\n"
+    lf_path.write_bytes(payload.encode("utf-8"))
+    crlf_path.write_bytes(payload.replace("\n", "\r\n").encode("utf-8"))
+
+    rep_lf = verify_file(lf_path)
+    rep_crlf = verify_file(crlf_path)
+    assert rep_lf.ok and rep_crlf.ok
+    assert rep_lf.first_hash == rep_crlf.first_hash
+    assert rep_lf.last_hash == rep_crlf.last_hash

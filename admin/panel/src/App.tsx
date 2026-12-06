@@ -11,11 +11,12 @@ import { OnlineUsers } from "./components/OnlineUsers";
 import { BlockedUsers } from "./components/BlockedUsers";
 import { BlockUserModal, type BlockTarget } from "./components/BlockUserModal";
 import { AuditLog } from "./components/AuditLog";
+import { ServerHealth } from "./components/ServerHealth";
 import { useRequestFeed } from "./hooks/useRequestFeed";
 import type { AdminSession, BlockedRow, RequestFilters, RequestRow } from "./types";
 import { EMPTY_FILTERS } from "./types";
 
-type Tab = "requests" | "online" | "blocked" | "audit";
+type Tab = "requests" | "online" | "blocked" | "health" | "audit";
 
 export default function App() {
   const [session, setSession] = useState<AdminSession | null>(null);
@@ -144,6 +145,9 @@ export default function App() {
             <button type="button" className={tab === "blocked" ? "tab active" : "tab"} onClick={() => setTab("blocked")}>
               Blocked{blockedRows.length > 0 ? ` (${blockedRows.length})` : ""}
             </button>
+            <button type="button" className={tab === "health" ? "tab active" : "tab"} onClick={() => setTab("health")}>
+              Server Health
+            </button>
             <button type="button" className={tab === "audit" ? "tab active" : "tab"} onClick={() => setTab("audit")}>
               Audit
             </button>
@@ -221,6 +225,8 @@ export default function App() {
           error={blockError}
         />
       )}
+
+      {tab === "health" && <ServerHealth />}
 
       {tab === "audit" && <AuditLog />}
 

@@ -9,10 +9,11 @@ pdfplumber==0.11.11
 PyMuPDF==2.2
 python-docx==1.2.0
 pytesseract==0.3.13
-onnxruntime==1.32.0
+onnxruntime==1.32.0          # CPU build; GPU build documented in requirements-gpu.txt
 tokenizers==0.23.3
 numpy==2.5.3
 huggingface_hub==1.32.0
+nvidia-ml-py==13.580.126     # pynvml: GPU telemetry for the heartbeat (no toolkit needed)
 mitmproxy==12.3.1
 brotli==1.2.1
 reportlab==5.1.3

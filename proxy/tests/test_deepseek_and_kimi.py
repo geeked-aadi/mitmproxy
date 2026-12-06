@@ -183,7 +183,33 @@ def test_kimi_web_sse_connect_rpc_presigned_uploads_and_api() -> None:
     frames = _decode_connect_frames(connect_bad.response.raw_content)
     assert any("Request Blocked by Security Gateway" in json.dumps(f) for f in frames)
 
-    # 4. api.moonshot.cn REST API prompt injection -> blocked
+    # 4. www.kimi.ai benign control + Connect-RPC prompt injection
+    kimi_ai_benign = make_json_flow(
+        "https://www.kimi.ai/apiv2/kimi.gateway.suggest.v1.FunctionSuggestionService/ListFunctionSuggestions",
+        {"query": "hello"},
+    )
+    asyncio.run(addon.request(kimi_ai_benign))
+    assert kimi_ai_benign.response is None
+
+    kimi_ai_bad = make_flow(
+        "POST",
+        "https://www.kimi.ai/apiv2/kimi.gateway.chat.v1.ChatService/Chat",
+        headers={"Content-Type": "application/connect+json"},
+        content=req_frame,
+    )
+    asyncio.run(addon.request(kimi_ai_bad))
+    assert kimi_ai_bad.response is not None
+    assert kimi_ai_bad.response.status_code == 200
+    assert adapter.validate_reply(kimi_ai_bad.response, kimi_ai_bad)
+    ai_frames = _decode_connect_frames(kimi_ai_bad.response.raw_content)
+    assert any(f.get("mask") == "block.text" for f in ai_frames)
+    assert any(
+        f.get("mask") == "message.status"
+        and f.get("message", {}).get("status") == "MESSAGE_STATUS_COMPLETED"
+        for f in ai_frames
+    )
+
+    # 5. api.moonshot.cn REST API prompt injection -> blocked
     moonshot_bad = make_json_flow(
         "https://api.moonshot.cn/v1/chat/completions",
         {

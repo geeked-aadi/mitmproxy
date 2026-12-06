@@ -155,6 +155,17 @@ export function RequestDetail({
             {row.bad_credit}
             {row.bad_credit_delta ? ` (+${row.bad_credit_delta})` : ""}
           </dd>
+          <dt>Flags &amp; State</dt>
+          <dd className="pill-row">
+            {row.degraded && <span className="pill pill-degraded">degraded</span>}
+            {row.partially_scanned && <span className="pill pill-warn">partially_scanned</span>}
+            {(row.flags ?? []).map((flag) => (
+              <span key={flag} className="pill pill-flag mono">
+                {flag}
+              </span>
+            ))}
+            {!row.degraded && !row.partially_scanned && !(row.flags?.length) && "—"}
+          </dd>
           <dt>File</dt>
           <dd>
             {row.file ? (
@@ -191,6 +202,46 @@ export function RequestDetail({
           </div>
         ))}
       </section>
+
+      {row.tier1_detail && (
+        <section className="block">
+          <h3>Tier 1/2 Detail</h3>
+          <p className="muted small">
+            Stability: <span className="mono">{row.tier1_detail.stable === false ? "UNSTABLE" : "stable"}</span>
+            {row.tier1_detail.variants?.length ? ` · ${row.tier1_detail.variants.length} variant(s)` : ""}
+          </p>
+          {(row.tier1_detail.segments ?? []).length > 0 && (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Segment</th>
+                    <th>Score</th>
+                    <th>Max</th>
+                    <th>Lang</th>
+                    <th>Tokens</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(row.tier1_detail.segments ?? []).map((seg, idx) => (
+                    <tr key={`${seg.segment ?? idx}`}>
+                      <td className="mono">{seg.segment ?? "—"}</td>
+                      <td className="mono">
+                        {typeof seg.aggregated_score === "number" ? seg.aggregated_score.toFixed(3) : "—"}
+                      </td>
+                      <td className="mono">
+                        {typeof seg.max_score === "number" ? seg.max_score.toFixed(3) : "—"}
+                      </td>
+                      <td className="mono">{seg.language ?? "—"}</td>
+                      <td className="mono">{seg.token_count ?? "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
 
       {flagged && (
         <section className="block sensitive">

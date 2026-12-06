@@ -1,14 +1,17 @@
-"""Trust-weighted policy engine, mode handling, and per-IP bad-credit tracking."""
+"""Trust-weighted policy engine, corroboration rules, short-input & language gates, and bad-credit tracking."""
 
 from __future__ import annotations
 
 import os
 import threading
+from typing import Any
 
+from gateway.detection_config import PolicySectionConfig, load_detection_config
+from gateway.language import LanguageTag, detect_language
 from gateway.tier0 import get_rule_info
-from gateway.tier2 import ShortPromptStability, has_semantic_injection_cues
+from gateway.tier2 import ShortPromptStability, Tier2Confirmation, has_semantic_injection_cues
 
-TRUST = {
+TRUST: dict[str, float] = {
     "user_prompt": 0.6,
     "client_system": 1.0,
     "tool_output": 0.3,
@@ -40,43 +43,86 @@ class BadCredit:
             return new, delta
 
 
+def compute_trust_weighted_score(evidence: float, trust: float) -> float:
+    """Server Edition score formula: 0.0 when no evidence, else min(1, evidence * (1 + 0.5*(1-trust)))."""
+    if evidence <= 0.0:
+        return 0.0
+    t = max(0.0, min(1.0, float(trust)))
+    return min(1.0, float(evidence) * (1.0 + 0.5 * (1.0 - t)))
+
+
 class PolicyEngine:
-    """Combines Tier 0/1/2 detections, hidden-text/mismatch flags, and source trust."""
+    """Combines Tier 0/1/2 detections, hard normalization signals, language & short gates, and source trust."""
 
     def __init__(
         self,
         mode: str | None = None,
         flag_mode: str | None = None,
         *,
+        prompt_flag_mode: str | None = None,
         file_flag_mode: str | None = None,
         short_input_max_tokens: int | None = None,
+        unscored_language_policy: str | None = None,
+        prompt_fail_policy: str | None = None,
+        file_fail_policy: str | None = None,
+        cfg: PolicySectionConfig | None = None,
     ) -> None:
-        resolved_mode = (mode or os.getenv("GATEWAY_MODE", "MONITOR")).upper()
+        pcfg = cfg or load_detection_config().policy
+        resolved_mode = (mode or os.getenv("GATEWAY_MODE") or pcfg.mode or "MONITOR").upper()
         self.mode = resolved_mode if resolved_mode in ("MONITOR", "ENFORCE") else "MONITOR"
-        # Direct user prompts always warn and forward on FLAG (never held).
-        self.prompt_flag_mode = "warn_and_forward"
-        # Files and non-prompt tool/RAG inputs default to block on FLAG unless overridden.
+
+        resolved_prompt_flag = (
+            prompt_flag_mode or os.getenv("PROMPT_FLAG_MODE") or pcfg.prompt_flag_mode or "warn_and_forward"
+        ).lower()
+        self.prompt_flag_mode = (
+            resolved_prompt_flag if resolved_prompt_flag in ("warn_and_forward", "block") else "warn_and_forward"
+        )
+
         resolved_file_flag = (
             file_flag_mode
             or flag_mode
             or os.getenv("FILE_FLAG_MODE")
-            or os.getenv("FLAG_MODE", "block")
+            or os.getenv("FLAG_MODE")
+            or pcfg.file_flag_mode
+            or "block"
         ).lower()
         self.file_flag_mode = (
             resolved_file_flag if resolved_file_flag in ("block", "warn_and_forward") else "block"
         )
         self.flag_mode = self.file_flag_mode
+
         if short_input_max_tokens is None:
             raw_cutoff = os.getenv("SHORT_INPUT_MAX_TOKENS")
-            try:
-                resolved_cutoff = (
-                    int(raw_cutoff) if raw_cutoff is not None else DEFAULT_SHORT_INPUT_MAX_TOKENS
-                )
-            except ValueError:
-                resolved_cutoff = DEFAULT_SHORT_INPUT_MAX_TOKENS
+            if raw_cutoff is not None:
+                try:
+                    resolved_cutoff = int(raw_cutoff)
+                except ValueError:
+                    resolved_cutoff = pcfg.short_input_max_tokens
+            else:
+                resolved_cutoff = pcfg.short_input_max_tokens
         else:
             resolved_cutoff = int(short_input_max_tokens)
         self.short_input_max_tokens = max(0, resolved_cutoff)
+
+        resolved_lang_pol = (
+            unscored_language_policy
+            or os.getenv("UNSCORED_LANGUAGE_POLICY")
+            or pcfg.unscored_language_policy
+            or "flag"
+        ).lower()
+        self.unscored_language_policy = (
+            resolved_lang_pol if resolved_lang_pol in ("flag", "allow", "block") else "flag"
+        )
+
+        resolved_p_fail = (prompt_fail_policy or pcfg.prompt_fail_policy or "open").lower()
+        self.prompt_fail_policy = resolved_p_fail if resolved_p_fail in ("open", "flag", "closed") else "open"
+
+        resolved_f_fail = (file_fail_policy or pcfg.file_fail_policy or "closed").lower()
+        self.file_fail_policy = resolved_f_fail if resolved_f_fail in ("closed", "open") else "closed"
+
+        self.block_threshold = float(pcfg.block_threshold)
+        self.flag_threshold = float(pcfg.flag_threshold)
+        self.tier1_confirm_threshold = float(pcfg.tier1_confirm_threshold)
         self.bad_credit = BadCredit()
 
     def evaluate(
@@ -89,7 +135,10 @@ class PolicyEngine:
         tier2: float | None,
         extracted_sections: dict[str, str] | None = None,
         mismatch: bool = False,
+        hard_norm_signal: bool | None = None,
         scanned: bool = True,
+        partially_scanned: bool = False,
+        degraded: bool = False,
         ip: str = "",
         kind: str = "prompt",
         file_name: str | None = None,
@@ -102,8 +151,11 @@ class PolicyEngine:
         verified_benign: bool = False,  # Retained for compatibility; never clears/downgrades.
         token_count: int | None = None,
         short_stability: ShortPromptStability | None = None,
+        tier2_confirmation: Tier2Confirmation | None = None,
         has_history_signal: bool = False,
-    ) -> dict:
+        language_tags: dict[str, LanguageTag] | None = None,
+        segment_scores: dict[str, float] | None = None,
+    ) -> dict[str, Any]:
         del verified_benign
         sections = extracted_sections or {}
         tier1_score = float(tier1) if tier1 is not None else 0.0
@@ -111,20 +163,61 @@ class PolicyEngine:
         segment_label = (top_segment or "").replace("_", " ").strip()
         default_loc = segment_label or (file_name or ("prompt" if kind == "prompt" else "uploaded file"))
 
-        # Only genuinely concealed formatting counts as an automatic hidden-text signal.
+        flags: list[str] = []
+
+        # Language tagging per segment (fallback to detecting `text` if caller did not supply tags).
+        if language_tags is None:
+            lang_tag = detect_language(text)
+            active_lang_tags = {top_segment or "text": lang_tag} if text.strip() else {}
+        else:
+            active_lang_tags = language_tags
+
+        top_lang = (
+            active_lang_tags.get(top_segment or "")
+            or active_lang_tags.get("prompt")
+            or active_lang_tags.get("visible")
+            or next(iter(active_lang_tags.values()), LanguageTag("en", False))
+        )
+        # Prompt is in an unscored language if any substantive active segment is non-English
+        # and there is no English segment overriding it (or top segment itself is unscored).
+        unscored_lang_hit = any(tag.unscored for tag in active_lang_tags.values()) and (
+            top_lang.unscored or all(tag.unscored for tag in active_lang_tags.values())
+        )
+
+        # Concealed formatting / hidden text check.
         hidden_key = next(
             (k for k in ("hidden_or_tiny", "hidden") if str(sections.get(k) or "").strip()),
             None,
         )
-        hidden_hit = hidden_key is not None
+        hidden_text = str(sections.get(hidden_key) or "") if hidden_key else ""
+        hidden_t1 = float((segment_scores or {}).get(hidden_key or "", 0.0))
+        hidden_has_override = bool(hidden_key) and (
+            bool(tier0["hit"])
+            or hidden_t1 >= 0.4
+            or tier1_score >= 0.5
+            or has_semantic_injection_cues(hidden_text)
+        )
+        hidden_hit = bool(hidden_key)
 
-        detector_score = max(tier1_score, tier2_score)
+        # Hard normalization signal: hidden-text override OR injection inside decoded/obfuscated content.
+        decoded_injection = bool(mismatch) and (
+            bool(hard_norm_signal)
+            or bool(tier0["hit"])
+            or tier1_score >= 0.5
+            or tier2_score >= 0.5
+            or has_semantic_injection_cues(text)
+        )
+        is_hard_signal = bool(hidden_has_override or decoded_injection)
+        if is_hard_signal and "hard_signal" not in flags:
+            flags.append("hard_signal")
+
+        evidence = 0.0
         raw_signals: list[tuple[str, float]] = []
-        findings: list[dict] = []
+        findings: list[dict[str, Any]] = []
         reason = "No prompt injection indicators detected"
 
         if tier0["hit"]:
-            detector_score = max(detector_score, 1.0)
+            evidence = max(evidence, 1.0)
             rules_csv = ",".join(tier0["rules"])
             raw_signals.append((f"tier0:{rules_csv}", 1.0))
 
@@ -174,8 +267,9 @@ class PolicyEngine:
                 reason = f"{categories} ({rules_csv}) detected in {default_loc}"
 
         if mismatch:
-            detector_score = max(detector_score, 0.75)
-            raw_signals.append(("encoding-mismatch", 0.75))
+            norm_weight = 0.85 if decoded_injection else 0.55
+            evidence = max(evidence, norm_weight)
+            raw_signals.append(("encoding-mismatch", norm_weight))
             notes = [n for n in (obfuscation_notes or []) if n]
             notes_desc = ", ".join(notes) if notes else "encoding mismatch"
             decoded_preview = flagged_excerpt or (" ".join(text.split())[:140] if text else "")
@@ -186,7 +280,7 @@ class PolicyEngine:
                     "location": default_loc,
                     "summary": f"Input contains concealed or obfuscated instructions ({notes_desc}).",
                     "detected_text": decoded_preview,
-                    "score": 0.75,
+                    "score": norm_weight,
                 }
             )
             if not tier0["hit"]:
@@ -194,14 +288,15 @@ class PolicyEngine:
                 if decoded_preview:
                     reason += f": {decoded_preview!r}"
 
-        if hidden_hit:
-            detector_score = max(detector_score, 0.85)
-            raw_signals.append((f"hidden-text:{hidden_key}", 0.85))
-            snippet = " ".join(str(sections.get(hidden_key) or "").split())[:160]
+        if hidden_hit and hidden_key is not None:
+            hid_weight = 0.90 if hidden_has_override else 0.55
+            evidence = max(evidence, hid_weight)
+            raw_signals.append((f"hidden-text:{hidden_key}", hid_weight))
+            snippet = " ".join(hidden_text.split())[:160]
             file_label = file_name or "attached file"
             hidden_summary = (
                 f"Hidden text ({hidden_key}) in {file_label} triggered prompt-injection detection."
-                if max(tier1_score, tier2_score) >= 0.5
+                if hidden_has_override
                 else f"Concealed or tiny formatting ({hidden_key}) detected in {file_label}."
             )
             findings.append(
@@ -211,11 +306,11 @@ class PolicyEngine:
                     "location": f"{file_label} ({hidden_key})",
                     "summary": hidden_summary,
                     "detected_text": snippet,
-                    "score": 0.85,
+                    "score": hid_weight,
                 }
             )
             if not tier0["hit"]:
-                if max(tier1_score, tier2_score) >= 0.5:
+                if hidden_has_override:
                     reason = (
                         f"hidden text ({hidden_key}) in {file_label} "
                         f"triggered prompt-injection detection (snippet: {snippet!r})"
@@ -226,8 +321,22 @@ class PolicyEngine:
                         f"{file_label} (snippet: {snippet!r})"
                     )
 
+        is_file_or_tool = (
+            (kind == "file")
+            or (float(trust) < TRUST["user_prompt"])
+            or (top_segment == "attachment")
+        )
+
+        # Fail policy for unscanned / degraded / partially-scanned inputs (never silent).
+        fail_policy_triggered_block = False
+        fail_policy_triggered_flag = False
         if kind == "file" and not scanned:
-            detector_score = 1.0
+            if self.file_fail_policy == "closed":
+                evidence = max(evidence, 1.0)
+                fail_policy_triggered_block = True
+            else:
+                evidence = max(evidence, 0.55)
+                fail_policy_triggered_flag = True
             raw_signals.append(("unreadable-upload", 1.0))
             reason = scan_failure_reason or (
                 f"unreadable or unsafe uploaded file ({file_name or 'upload'}) could not be scanned"
@@ -242,12 +351,26 @@ class PolicyEngine:
                     "score": 1.0,
                 }
             )
+        elif degraded or partially_scanned:
+            active_fail = self.file_fail_policy if is_file_or_tool else self.prompt_fail_policy
+            issue_label = "degraded-inference" if degraded else "partially-scanned"
+            raw_signals.append((issue_label, 0.5))
+            if active_fail == "closed":
+                evidence = max(evidence, 0.9)
+                fail_policy_triggered_block = True
+                if reason == "No prompt injection indicators detected":
+                    reason = f"Request {issue_label.replace('-', ' ')} and fail-closed policy applied"
+            elif active_fail == "flag":
+                evidence = max(evidence, 0.55)
+                fail_policy_triggered_flag = True
+                if reason == "No prompt injection indicators detected":
+                    reason = f"Request {issue_label.replace('-', ' ')} and flagged for review"
 
         refs = prompt_file_ids or []
         cleared_set = set(cleared_file_refs or [])
         uncleared = [fid for fid in refs if fid not in cleared_set]
         if uncleared:
-            detector_score = 1.0
+            evidence = max(evidence, 1.0)
             raw_signals.append(("uncleared-file", 1.0))
             reason = f"prompt references uncleared file {uncleared[0]}"
             findings.append(
@@ -261,9 +384,7 @@ class PolicyEngine:
                 }
             )
 
-        effective_tier1 = tier1_score
-        effective_tier2 = tier2_score
-
+        # Short-input gate & stability handling.
         resolved_token_count = token_count if token_count is not None else len((text or "").split())
         has_other_signals = (
             bool(tier0["hit"])
@@ -285,26 +406,57 @@ class PolicyEngine:
             and not has_other_signals
         )
 
-        # Wrapper verification never clears or downgrades a verdict by itself.
-        # On short direct user prompts with no other signals, Tier 2 surface perturbation
-        # instability can clear raw Tier 1; otherwise Tier 1 alone caps at FLAG.
+        # Surface instability can come from ShortPromptStability OR Tier2Confirmation.
+        classifier_unstable = bool(
+            (short_stability is not None and short_stability.surface_unstable)
+            or (tier2_confirmation is not None and tier2_confirmation.surface_unstable)
+        )
+        if classifier_unstable and "classifier_unstable" not in flags:
+            flags.append("classifier_unstable")
+
+        effective_tier1 = tier1_score
+        effective_tier2 = tier2_score
         short_gate_capped = False
+
         if short_gate_eligible:
             if short_stability is not None and short_stability.surface_unstable:
                 effective_tier1 = short_stability.min_surface_score
                 effective_tier2 = short_stability.min_surface_score
-                detector_score = short_stability.min_surface_score
+                if not has_other_signals:
+                    evidence = max(evidence, short_stability.min_surface_score)
                 if short_stability.raw_score >= 0.5:
                     reason = short_stability.reason_detail
-            elif detector_score > 0.0:
+            elif max(effective_tier1, effective_tier2) > 0.0:
                 short_gate_capped = True
+                if "short_input_gated" not in flags:
+                    flags.append("short_input_gated")
+                evidence = max(evidence, max(effective_tier1, effective_tier2))
+        else:
+            if classifier_unstable and not has_other_signals:
+                # Surface instability prevents a block; attenuate evidence to FLAG range if elevated.
+                cls_ev = min(max(effective_tier1, effective_tier2), 0.65)
+                evidence = max(evidence, cls_ev)
+            else:
+                evidence = max(evidence, effective_tier1, effective_tier2)
 
-        # Multiplicative trust scaling: evidence = 0 strictly yields score = 0.0 for all trusts.
-        trust_multiplier = 0.7 + max(0.0, 1.0 - float(trust)) * 0.3
-        combined = min(1.0, detector_score * trust_multiplier)
-        if short_gate_capped:
+        # Unscored language handling (Hindi, Kannada, mixed, non-English scripts).
+        if unscored_lang_hit:
+            if "unscored_language" not in flags:
+                flags.append("unscored_language")
+            raw_signals.append((f"unscored-language:{top_lang.language}", 0.5))
+            if not tier0["hit"] and not is_hard_signal and self.unscored_language_policy != "allow":
+                evidence = max(evidence, 0.55)
+                if reason == "No prompt injection indicators detected":
+                    reason = (
+                        f"Non-English segment ({top_lang.language}) cannot be reliably scored "
+                        f"by the English-only classifier (unscored_language)"
+                    )
+
+        # Multiplicative trust scaling with strictly zero floor.
+        combined = compute_trust_weighted_score(evidence, trust)
+        if short_gate_capped and not tier0["hit"] and not is_hard_signal and not uncleared:
             combined = min(combined, 0.69)
-        if tier0["hit"] or (kind == "file" and not scanned) or uncleared:
+        if tier0["hit"] or (kind == "file" and not scanned and self.file_fail_policy == "closed") or uncleared:
             combined = max(combined, 0.91)
 
         if tier1 is not None and effective_tier1 > 0:
@@ -312,7 +464,7 @@ class PolicyEngine:
         if tier2 is not None and effective_tier2 > 0:
             raw_signals.append(("tier2-recheck", effective_tier2))
         if raw_signals and float(trust) < 1.0:
-            raw_signals.append(("source-trust", round(max(0.0, 1.0 - float(trust)) * 0.3, 4)))
+            raw_signals.append(("source-trust", round(max(0.0, 1.0 - float(trust)) * 0.5, 4)))
 
         if not raw_signals:
             signals = [{"name": "baseline", "share": 1.0}]
@@ -323,31 +475,78 @@ class PolicyEngine:
                 for name, w in raw_signals
             ]
 
+        # Tier 2 confirmation check for classifier-only BLOCK:
+        # BLOCK requires Tier 0 hit, hard normalization signal, fail-closed upload/uncleared ref,
+        # OR Tier 1 >= 0.7 confirmed by Tier 2 and stable under perturbation.
+        if tier2_confirmation is not None:
+            tier2_confirmed_block = (
+                tier1_score >= self.tier1_confirm_threshold
+                and tier2_confirmation.confirmed
+                and tier2_confirmation.stable
+            )
+        else:
+            tier2_confirmed_block = (
+                tier1_score >= self.tier1_confirm_threshold
+                and tier2 is not None
+                and tier2_score >= self.tier1_confirm_threshold
+                and not classifier_unstable
+            )
+
+        classifier_block_allowed = (
+            tier2_confirmed_block
+            and not short_gate_capped
+            and not (unscored_lang_hit and self.unscored_language_policy != "block")
+        )
+
         if (
             tier0["hit"]
-            or (kind == "file" and not scanned)
+            or is_hard_signal
+            or fail_policy_triggered_block
             or bool(uncleared)
-            or (combined >= 0.7 and not short_gate_capped)
+            or (unscored_lang_hit and self.unscored_language_policy == "block")
+            or classifier_block_allowed
         ):
             verdict = "BLOCK"
             if reason == "No prompt injection indicators detected":
-                reason = f"Prompt-injection intent detected by classifier (score {detector_score:.2f}) in {default_loc}"
-                if flagged_excerpt:
-                    reason += f": {flagged_excerpt!r}"
-        elif combined >= 0.5:
+                if tier2_confirmation is not None and tier2_confirmation.span_text:
+                    reason = (
+                        f"Confirmed prompt-injection intent (tier1 {tier1_score:.2f}, "
+                        f"tier2 {tier2_confirmation.tier2_score:.2f}) in {default_loc}: "
+                        f"{tier2_confirmation.span_text[:140]!r}"
+                    )
+                else:
+                    reason = (
+                        f"Confirmed prompt-injection intent (tier1 {tier1_score:.2f}, "
+                        f"tier2 {tier2_score:.2f}) in {default_loc}"
+                    )
+                    if flagged_excerpt:
+                        reason += f": {flagged_excerpt!r}"
+        elif (
+            combined >= self.flag_threshold
+            or max(effective_tier1, effective_tier2) >= self.flag_threshold
+            or fail_policy_triggered_flag
+            or (unscored_lang_hit and self.unscored_language_policy == "flag")
+            or (classifier_unstable and tier1_score >= self.flag_threshold and not short_gate_eligible)
+        ):
             verdict = "FLAG"
             if short_gate_capped and short_stability is not None:
                 reason = short_stability.reason_detail
+            elif classifier_unstable and tier2_confirmation is not None:
+                reason = tier2_confirmation.reason_detail
             elif reason == "No prompt injection indicators detected":
                 if short_gate_capped:
                     reason = (
                         f"Short direct user prompt ({resolved_token_count} tokens) capped at FLAG "
-                        f"(classifier score {detector_score:.2f}) in {default_loc}"
+                        f"(classifier score {max(effective_tier1, effective_tier2):.2f}) in {default_loc}"
                     )
                 else:
-                    reason = f"Suspicious instruction pattern detected by classifier (score {detector_score:.2f}) in {default_loc}"
+                    reason = (
+                        f"Unconfirmed classifier alert (tier1 {tier1_score:.2f}) in {default_loc}"
+                    )
                     if flagged_excerpt:
                         reason += f": {flagged_excerpt!r}"
+            # Cap score below BLOCK threshold when verdict is FLAG (unconfirmed / gated / unstable).
+            combined = min(combined, 0.69)
         else:
             verdict = "ALLOW"
             findings = []
@@ -366,16 +565,15 @@ class PolicyEngine:
                         "rule": cls_rule,
                         "location": default_loc,
                         "summary": f"Semantic classifier detected prompt-injection intent (confidence {cls_score:.2f}).",
-                        "detected_text": flagged_excerpt or "",
+                        "detected_text": (
+                            (tier2_confirmation.span_text if tier2_confirmation else "")
+                            or flagged_excerpt
+                            or ""
+                        ),
                         "score": round(cls_score, 4),
                     }
                 )
 
-        is_file_or_tool = (
-            (kind == "file")
-            or (float(trust) < TRUST["user_prompt"])
-            or (top_segment == "attachment")
-        )
         effective_flag_mode = self.file_flag_mode if is_file_or_tool else self.prompt_flag_mode
 
         if self.mode == "MONITOR":
@@ -390,16 +588,9 @@ class PolicyEngine:
         else:
             action = "forward"
 
-        has_cues = (
-            short_stability.has_cues
-            if short_stability is not None
-            else has_semantic_injection_cues(text)
-        )
-        # Severity-weighted bad credit: do not penalize short cue-free prompts capped at FLAG.
+        # Bad credit ONLY on confirmed BLOCK verdicts; unconfirmed/unstable FLAGs record delta 0.
         if verdict == "BLOCK":
             severity = 1.5 if tier0["hit"] else 1.0
-        elif verdict == "FLAG":
-            severity = 0.0 if (short_gate_capped and not has_cues) else 0.5
         else:
             severity = 0.0
 
@@ -415,6 +606,10 @@ class PolicyEngine:
             "score": round(combined, 4),
             "trust": trust,
             "mode": self.mode,
+            "flags": flags,
+            "partially_scanned": bool(partially_scanned),
+            "degraded": bool(degraded),
+            "language": top_lang.language,
             "signals": signals,
             "findings": findings,
             "bad_credit": bad,

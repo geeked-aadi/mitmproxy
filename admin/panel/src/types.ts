@@ -5,6 +5,46 @@ export type Kind = "prompt" | "file";
 export type Verdict = "ALLOW" | "FLAG" | "BLOCK";
 export type Action = "forward" | "warn_forward" | "synthetic_reply" | "403";
 export type Mode = "MONITOR" | "ENFORCE";
+export type ConnectionMode = "proxy" | "wireguard" | "both";
+export type ApplyStatus = "applied" | "pending" | "failed" | "rolled_back";
+export type DeviceKind = "lan_ip" | "tailscale" | "wireguard" | "proxy_ip";
+export type DeviceStatus = "active" | "pending" | "revoked";
+
+export interface ConnectionPaths {
+  lan_proxy: boolean;
+  tailscale_proxy: boolean;
+  wireguard: boolean;
+}
+
+export interface ServerSettingsRow {
+  id: number;
+  desired_mode: ConnectionMode;
+  applied_mode: ConnectionMode | null;
+  desired_paths?: ConnectionPaths;
+  applied_paths?: ConnectionPaths;
+  apply_status: ApplyStatus;
+  last_error: string | null;
+  desired_by: string | null;
+  desired_at: string;
+  applied_at: string | null;
+  bind_addresses: string[];
+  pac_url: string | null;
+}
+
+export interface DeviceRow {
+  id: string;
+  user_name: string;
+  label: string;
+  kind: DeviceKind;
+  ip: string | null;
+  wg_public_key: string | null;
+  wg_port: number | null;
+  status: DeviceStatus;
+  created_by: string | null;
+  created_at: string;
+  revoked_at: string | null;
+  last_seen: string | null;
+}
 
 export interface FileMeta {
   name: string;
@@ -23,6 +63,25 @@ export interface Tier0 {
   rules: string[];
 }
 
+export interface Tier1DetailSegment {
+  segment?: string;
+  aggregated_score?: number;
+  max_score?: number;
+  top_k_mean?: number;
+  count_above_05?: number;
+  count_above_09?: number;
+  scale_agreement?: number | null;
+  token_count?: number;
+  language?: string;
+  [key: string]: unknown;
+}
+
+export interface Tier1Detail {
+  segments?: Tier1DetailSegment[];
+  stable?: boolean;
+  variants?: Array<Record<string, unknown>>;
+}
+
 /** One rows of public.requests (identical to the local request record). */
 export interface RequestRow {
   request_id: string;
@@ -39,6 +98,9 @@ export interface RequestRow {
   tier0: Tier0;
   tier1: number | null;
   tier2: number | null;
+  client_kind?: DeviceKind | null;
+  device_id?: string | null;
+  device_label?: string | null;
   signals: Signal[];
   verdict: Verdict;
   action: Action;
@@ -48,8 +110,54 @@ export interface RequestRow {
   bad_credit_delta: number;
   excerpt: string | null;
   synthetic_text: string | null;
+  flags?: string[];
+  degraded?: boolean;
+  partially_scanned?: boolean;
+  tier1_detail?: Tier1Detail | null;
   prev_hash: string;
   audit_hash: string;
+}
+
+export interface GatewayStatusRow {
+  id: number;
+  ts: string;
+  host: string;
+  gateway_version: string;
+  status: "ok" | "degraded" | "error";
+  proxy_up?: boolean;
+  gateway_up?: boolean;
+  inference_provider: string;
+  inference_fp16: boolean;
+  inference_ready: boolean;
+  degraded: boolean;
+  fallback_reason: string;
+  model_version: string;
+  queue_depth: number;
+  p50_ms: number | null;
+  p95_ms: number | null;
+  p99_ms: number | null;
+  scans_total: number;
+  blocks_total: number;
+  flags_total: number;
+  partial_scan_count?: number;
+  failed_count?: number;
+  gpu_name: string;
+  gpu_index: number | null;
+  gpu_util_pct: number | null;
+  gpu_mem_used_mb: number | null;
+  gpu_mem_total_mb: number | null;
+  gpu_temp_c: number | null;
+  gpu_power_w: number | null;
+  gpu_power_limit_w: number | null;
+  gpu_clock_sm_mhz: number | null;
+  gpu_clock_mem_mhz: number | null;
+  gpu_throttle_reasons: string[];
+  audit_queue_depth: number;
+  audit_last_hash: string | null;
+  sync_pending: number;
+  spool_size?: number;
+  sync_lag_ms?: number | null;
+  details?: Record<string, unknown>;
 }
 
 export interface FlagRow {

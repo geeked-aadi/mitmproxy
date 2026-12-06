@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
+.venv-ref/
 venv/
 .pytest_cache/
 .mypy_cache/
@@ -20,12 +21,14 @@ dist/
 .env
 .env.local
 .env.*.local
+gateway.yaml
 *.pem
 *.key
 proxy/certs/
 
 # Local data and downloaded models
 data/audit/*.jsonl
+data/audit/*.json
 data/sync/
 data/eval/
 data/.tmp/
@@ -33,6 +36,7 @@ models/
 
 # Editor, IDE, and OS artefacts
 .kilo/
+.vscode/
 .DS_Store
 Thumbs.db
 *.swp
@@ -41,3 +45,13 @@ Thumbs.db
 
 # Build artefacts
 *.log
+
+captures/
+logs/
+
+# Evaluation outputs, datasets, and local scratch/reference files
+eval/out/
+sql-console-for-deepset-prompt-injections.csv
+tools/_bench_gpu.json
+tools/_render_bench.py
+RICE-main/

@@ -46,6 +46,7 @@ class StubGatewayState:
     def __init__(self, required_token: str = "", mode: ModeKind = "ENFORCE") -> None:
         self.required_token = required_token
         self.mode: ModeKind = mode
+        self.ready: bool = True
         self.default_verdict: VerdictKind = "ALLOW"
         self.default_reason: str = ""
         self.scripted_queue: list[ScriptedVerdict] = []
@@ -63,6 +64,7 @@ class StubGatewayState:
 
     def reset(self) -> None:
         """Clear recorded traffic and reset scripted queue."""
+        self.ready = True
         self.scripted_queue.clear()
         self.scan_requests.clear()
         self.uploaded_files.clear()
@@ -104,6 +106,9 @@ def create_stub_gateway_app(state: StubGatewayState | None = None) -> tuple[Fast
 
     async def _evaluate(req: ScanRequest, raw_bytes: bytes | None = None) -> ScanResponse:
         gw_state.scan_requests.append(req)
+
+        if not gw_state.ready:
+            raise HTTPException(status_code=503, detail="Gateway not ready")
 
         if gw_state.scripted_queue:
             scripted = gw_state.scripted_queue.pop(0)
@@ -268,7 +273,15 @@ def create_stub_gateway_app(state: StubGatewayState | None = None) -> tuple[Fast
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
-        return {"status": "ok", "mode": gw_state.mode, "stub": True}
+        return {"status": "ok", "mode": gw_state.mode, "ready": gw_state.ready, "stub": True}
+
+    @app.get("/ready")
+    async def ready() -> JSONResponse:
+        status = 200 if gw_state.ready else 503
+        return JSONResponse(
+            {"ready": gw_state.ready, "mode": gw_state.mode, "stub": True},
+            status_code=status,
+        )
 
     @app.post("/scan", response_model=ScanResponse)
     async def scan_prompt(

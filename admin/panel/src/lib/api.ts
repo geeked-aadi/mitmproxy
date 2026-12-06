@@ -10,6 +10,7 @@ import type {
   BlockedRow,
   CreditEvent,
   FlagRow,
+  GatewayStatusRow,
   RequestFilters,
   RequestRow,
   UserRow,
@@ -292,6 +293,32 @@ export async function fetchAdminActions(limit = 100): Promise<AdminAction[]> {
     .limit(limit);
   if (error) throw new Error(error.message);
   return (data ?? []) as AdminAction[];
+}
+
+export async function fetchGatewayStatus(limit = 20): Promise<GatewayStatusRow[]> {
+  const { data, error } = await supabase()
+    .from("gateway_status")
+    .select("*")
+    .order("ts", { ascending: false })
+    .limit(limit);
+  if (error) throw new Error(error.message);
+  return (data ?? []) as GatewayStatusRow[];
+}
+
+export function subscribeGatewayStatus(onInsert: (row: GatewayStatusRow) => void): () => void {
+  const client = supabase();
+  realtimeChannelSeq += 1;
+  const channel: RealtimeChannel = client
+    .channel(`gateway-status-${realtimeChannelSeq}`)
+    .on(
+      "postgres_changes",
+      { event: "INSERT", schema: "public", table: "gateway_status" },
+      (payload) => onInsert(payload.new as GatewayStatusRow),
+    )
+    .subscribe();
+  return () => {
+    void client.removeChannel(channel);
+  };
 }
 
 export interface RealtimeHandlers {

@@ -225,6 +225,13 @@ export function RequestTable(props: Props) {
                     <span className={`badge ${verdictClass(row.verdict)}`}>{row.verdict}</span>
                     <span className="pill kind-pill">{row.kind.toUpperCase()}</span>
                     <span className="pill mode-pill">{row.mode}</span>
+                    {row.degraded && <span className="pill pill-degraded">DEGRADED</span>}
+                    {row.partially_scanned && <span className="pill pill-warn">PARTIAL</span>}
+                    {(row.flags ?? []).map((flag) => (
+                      <span key={flag} className="pill pill-flag mono">
+                        {flag}
+                      </span>
+                    ))}
                     {isIpBlocked && <span className="badge v-block">USER BLOCKED</span>}
                   </div>
                   <span className="muted small">{formatTs(row.ts)}</span>
@@ -441,6 +448,17 @@ export function RequestTable(props: Props) {
                     <td>
                       <span className={`badge ${verdictClass(row.verdict)}`}>{verdictText(row.verdict)}</span>
                       <div className="muted small">{row.mode}</div>
+                      {(row.degraded || row.partially_scanned || (row.flags && row.flags.length > 0)) && (
+                        <div className="pill-row" style={{ marginTop: "0.2rem" }}>
+                          {row.degraded && <span className="pill pill-degraded">degraded</span>}
+                          {row.partially_scanned && <span className="pill pill-warn">partial</span>}
+                          {(row.flags ?? []).map((flag) => (
+                            <span key={flag} className="pill pill-flag mono">
+                              {flag}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </td>
                     <td>{actionLabel(row.action)}</td>
                     <td>{row.latency_ms == null ? "—" : `${Math.round(row.latency_ms)} ms`}</td>

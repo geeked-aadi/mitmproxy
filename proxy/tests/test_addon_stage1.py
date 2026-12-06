@@ -221,48 +221,21 @@ def test_block_prompt_and_upload_and_cleared_file_link() -> None:
 
 
 def test_fail_policies_slow_down_unrecognised_and_403_fallback() -> None:
-    # Gateway slow (timeout) -> upload accepted, fault recorded, prompt blocked with fault details
+    # Gateway timeout -> upload fail-closed (4xx, not forwarded), event recorded
     addon_slow, gw_slow, _ = build_test_addon(timeout_s=0.05)
     gw_slow.queue_verdict(ScriptedVerdict(delay_s=0.25))
     up_slow = make_multipart_flow(
         "https://api.openai.com/v1/files",
         parts=[("file", "a.txt", "text/plain", b"hello")],
     )
+    original_upload = bytes(up_slow.request.raw_content)
     asyncio.run(addon_slow.request(up_slow))
-    assert up_slow.response is None
-    assert any("gateway_unreachable" in e.reason for e in gw_slow.events)
-    up_slow.response = http.Response.make(
-        200,
-        json.dumps({"id": "file-slow-1", "object": "file"}).encode("utf-8"),
-        {"Content-Type": "application/json"},
-    )
-    asyncio.run(addon_slow.response(up_slow))
-    assert addon_slow.state.is_file_blocked("file-slow-1")
+    assert up_slow.response is not None
+    assert up_slow.response.status_code >= 400
+    assert up_slow.request.raw_content == original_upload
+    assert any("gateway_unreachable" in e.reason and e.kind == "file" for e in gw_slow.events)
 
-    # Even if gateway is ALSO slow on prompt send, known faulty file triggers detailed synthetic reply
-    gw_slow.queue_verdict(ScriptedVerdict(delay_s=0.25))
-    pr_with_slow_file = make_json_flow(
-        "https://api.openai.com/v1/chat/completions",
-        {
-            "model": "gpt-4o",
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "Read a.txt"},
-                        {"type": "file", "file": {"file_id": "file-slow-1"}},
-                    ],
-                }
-            ],
-        },
-    )
-    asyncio.run(addon_slow.request(pr_with_slow_file))
-    assert pr_with_slow_file.response is not None
-    assert pr_with_slow_file.response.status_code == 200
-    assert "a.txt" in pr_with_slow_file.response.text
-    assert "gateway_unreachable" in pr_with_slow_file.response.text
-
-    # Prompt without faulty files still fails open when gateway times out
+    # Prompt without a file still fails open when the gateway times out
     gw_slow.queue_verdict(ScriptedVerdict(delay_s=0.25))
     pr_slow = make_json_flow(
         "https://api.openai.com/v1/chat/completions",
@@ -270,8 +243,9 @@ def test_fail_policies_slow_down_unrecognised_and_403_fallback() -> None:
     )
     asyncio.run(addon_slow.request(pr_slow))
     assert pr_slow.response is None  # fail-open
+    assert any("gateway_unreachable" in e.reason and e.kind == "prompt" for e in gw_slow.events)
 
-    # Gateway down (HTTP 503) -> upload accepted with fault recorded, prompt fails open if no faulty file
+    # Gateway not ready (HTTP 503) -> upload fail-closed, event recorded
     addon_down, gw_down, _ = build_test_addon()
     gw_down.queue_verdict(ScriptedVerdict(http_status=503))
     up_down = make_multipart_flow(
@@ -279,8 +253,9 @@ def test_fail_policies_slow_down_unrecognised_and_403_fallback() -> None:
         parts=[("file", "a.txt", "text/plain", b"hello")],
     )
     asyncio.run(addon_down.request(up_down))
-    assert up_down.response is None
-    assert any("gateway_unreachable" in e.reason for e in gw_down.events)
+    assert up_down.response is not None
+    assert up_down.response.status_code >= 400
+    assert any("gateway_not_ready" in e.reason and e.kind == "file" for e in gw_down.events)
 
     # Unrecognised upload request to allowlisted host -> accepted, event logged, fault recorded
     unrec_upload = make_multipart_flow(

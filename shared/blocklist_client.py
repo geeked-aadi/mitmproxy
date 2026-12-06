@@ -365,6 +365,25 @@ class BlockList:
         with self._lock:
             return self._blocked.get(ip)
 
+    def is_device_blocked(
+        self,
+        ip: str,
+        *,
+        device_id: str | None = None,
+        user_name: str | None = None,
+    ) -> BlockInfo | None:
+        """Check block status by IP, device_id, or resolved user_name (covers proxy_ip and wireguard)."""
+        with self._lock:
+            if ip in self._blocked:
+                return self._blocked[ip]
+            if device_id and device_id in self._blocked:
+                return self._blocked[device_id]
+            if user_name:
+                for info in self._blocked.values():
+                    if info.user == user_name:
+                        return info
+            return None
+
     def user_for(self, ip: str) -> str | None:
         with self._lock:
             blocked = self._blocked.get(ip)

@@ -78,6 +78,9 @@ class ScanRequest(BaseModel):
     ts: str = Field(default_factory=utc_now_iso)
     prompt: PromptPayload | None = None
     file: FileMeta | None = None
+    client_kind: Literal["proxy_ip", "wireguard"] | None = None
+    device_id: str | None = None
+    device_label: str | None = None
 
 
 class Tier0Match(BaseModel):
@@ -128,9 +131,13 @@ class ScanResponse(BaseModel):
     trust: float = 0.6
     mode: ModeKind = "ENFORCE"
     scanned: bool = True
+    partially_scanned: bool = False
+    degraded: bool = False
+    flags: list[str] = Field(default_factory=list)
     tier0: Tier0Result = Field(default_factory=Tier0Result)
     tier1: float | None = None
     tier2: float | None = None
+    tier1_detail: dict[str, Any] | None = None
     signals: list[SignalShare] = Field(default_factory=list)
     findings: list[DetectionFinding] = Field(default_factory=list)
     latency_ms: float = 0.0

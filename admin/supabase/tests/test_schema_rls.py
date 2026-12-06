@@ -71,6 +71,7 @@ def test_all_contract_tables_exist(db) -> None:
         "admin_actions",
         "activity_credits",
         "app_settings",
+        "gateway_status",
     ):
         assert expected in names
 
@@ -82,7 +83,7 @@ def test_requests_carries_audit_hash_and_unique_request_id(db) -> None:
             "where table_name = 'requests' and table_schema = 'public'"
         )
         columns = {row[0] for row in cursor.fetchall()}
-        assert {"audit_hash", "prev_hash", "excerpt", "synthetic_text"} <= columns
+        assert {"audit_hash", "prev_hash", "excerpt", "synthetic_text", "flags", "degraded", "partially_scanned", "tier1_detail"} <= columns
         cursor.execute(
             "select constraint_name from information_schema.table_constraints "
             "where table_name = 'requests' and constraint_type = 'PRIMARY KEY'"
@@ -122,13 +123,13 @@ def test_realtime_publication_includes_requests_flags_activity(db) -> None:
         assert {"requests", "flags", "user_activity"} <= tables
 
 
-def test_seed_and_activity_idempotency(db) -> None:
+def test_seed_and_activity_idempotency(db, tmp_path: Path) -> None:
     from admin.sync.worker import SyncWorker, WorkerConfig
 
     config = WorkerConfig(
         events_path=Path(os.devnull),
         spool_path=Path(os.devnull),
-        state_path=Path("/tmp/pig-test-state.json"),
+        state_path=tmp_path / "pig-test-state.json",
         users_yaml_path=Path(os.devnull),
     )
     worker = SyncWorker(config)

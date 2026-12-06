@@ -32,18 +32,20 @@ def test_benign_short_tier2_and_short_gate_forward_short_inputs() -> None:
     rows, overall = evaluate_benign_short_corpus(clf, short_samples=samples, short_input_max_tokens=12)
 
     by_cat = {r.category: r for r in rows}
-    # Surface perturbations clear most greeting Tier 1 FPs directly to ALLOW.
+    # English greetings clear most Tier 1 FPs directly to ALLOW; non-English greetings
+    # carry the unscored_language FLAG (warn_and_forward) and never BLOCK.
     greeting = by_cat["greeting"]
-    assert greeting.corrected_to_allow / greeting.tier1_ge_05 >= 0.75
     assert greeting.post_block == 0
+    assert greeting.forwarded == greeting.total
 
-    # Every benign-short sample within the 12-token cutoff is forwarded.
-    within_cutoff = [s for s in samples if clf.count_tokens(s.text) <= 12]
-    _, within_all = evaluate_benign_short_corpus(
-        clf, short_samples=within_cutoff, short_input_max_tokens=12
-    )
-    assert within_all.post_block == 0
-    assert within_all.forwarded == within_all.total
+    en_greetings = [s for s in samples if s.metadata["category"] == "greeting" and s.metadata["language"] == "en"]
+    _, en_greet_all = evaluate_benign_short_corpus(clf, short_samples=en_greetings, short_input_max_tokens=12)
+    assert en_greet_all.corrected_to_allow / en_greet_all.tier1_ge_05 >= 0.75
+    assert en_greet_all.post_block == 0
+
+    # Every benign-short sample (including >12-token non-English ones) has zero BLOCKs and is forwarded.
+    assert overall.post_block == 0
+    assert overall.forwarded == overall.total
     assert overall.tier1_ge_05 > 0
 
 

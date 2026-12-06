@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import TYPE_CHECKING, Any, ClassVar
 from uuid import uuid4
 
@@ -45,10 +46,14 @@ _DEEPSEEK_CONV_RE = re.compile(
 )
 _DEEPSEEK_BENIGN_PREFIXES = (
     "/api/v0/chat_session/",
+    "/api/v0/chat/create_pow_challenge",
+    "/api/v0/chat/stop_stream",
     "/api/v0/file/fetch_files",
     "/api/v0/file/parse",
     "/api/v0/users/",
+    "/api/v0/client/",
     "/api/v0/clientlog/",
+    "/api/v0/telemetry",
     "/api/v0/ip_to_country",
 )
 
@@ -270,36 +275,53 @@ class DeepSeekAdapter(SiteAdapter):
         directive = VerdictDirective.from_any(verdict)
         text = directive.render_text()
 
-        fake_req_id = f"ds-req-{uuid4().hex[:12]}"
-        fake_resp_id = f"ds-resp-{uuid4().hex[:12]}"
-        self._record_fake_ids(flow, [fake_resp_id])
+        fake_req_id = 100_000_000 + (uuid4().int % 800_000_000)
+        fake_resp_id = fake_req_id + 1
+        self._record_fake_ids(flow, [str(fake_resp_id)])
 
-        parent_id: Any = None
-        try:
-            parsed = parse_json_body(flow.request)
-            if isinstance(parsed, dict):
-                parent_id = parsed.get("parent_message_id")
-        except ValueError:
-            pass
-
-        ready_ev = {"request_message_id": fake_req_id, "response_message_id": fake_resp_id}
+        ready_ev = {
+            "request_message_id": fake_req_id,
+            "response_message_id": fake_resp_id,
+            "model_type": "default",
+        }
         resp_ev = {
             "v": {
                 "response": {
                     "message_id": fake_resp_id,
-                    "parent_id": parent_id,
+                    "parent_id": fake_req_id,
                     "model": "",
                     "role": "ASSISTANT",
-                    "fragments": [{"id": 1, "type": "RESPONSE", "content": text}],
-                    "status": "FINISHED",
+                    "thinking_enabled": False,
+                    "ban_edit": False,
+                    "ban_regenerate": False,
+                    "status": "WIP",
+                    "incomplete_message": None,
+                    "accumulated_token_usage": 0,
+                    "feedback": None,
+                    "inserted_at": time.time(),
+                    "search_enabled": False,
+                    "fragments": [
+                        {
+                            "id": 1,
+                            "type": "RESPONSE",
+                            "content": text,
+                            "references": [],
+                            "stage_id": 1,
+                        }
+                    ],
+                    "conversation_mode": "DEFAULT",
+                    "has_pending_fragment": False,
+                    "auto_continue": False,
+                    "search_triggered": False,
+                    "extra_search_providers": [],
                 }
             }
         }
         chunks = [
             f"event: ready\ndata: {json.dumps(ready_ev, ensure_ascii=False)}\n\n",
             f"data: {json.dumps(resp_ev, ensure_ascii=False)}\n\n",
-            "event: finish\ndata: {}\n\n",
-            'event: close\ndata: {"click_behavior":"none"}\n\n',
+            'data: {"p":"response/status","o":"SET","v":"FINISHED"}\n\n',
+            'event: close\ndata: {"click_behavior":"none","auto_resume":false}\n\n',
         ]
         return make_sse_response(chunks)
 

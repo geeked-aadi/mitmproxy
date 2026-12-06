@@ -43,6 +43,8 @@ _CONVERSATION_PATHS = frozenset(
         "/backend-api/conversation",
         "/backend-api/f/conversation",
         "/backend-api/conversation/experimental",
+        "/backend-anon/conversation",
+        "/backend-anon/f/conversation",
         "/api/conversation",
     }
 )

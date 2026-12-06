@@ -688,4 +688,44 @@ ul.plain li:last-child {
   }
 }
 
+.health-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  gap: 0.9rem;
+}
+
+.health-card {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 0.85rem 1rem;
+}
+
+.warn-banner {
+  background: rgba(201, 154, 46, 0.14);
+  border: 1px solid var(--flag);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 0.65rem 0.9rem;
+  margin-bottom: 0.9rem;
+}
+
+.pill-degraded {
+  background: rgba(200, 80, 63, 0.2);
+  color: #f39a8e;
+  border-color: var(--block);
+}
+
+.pill-warn {
+  background: rgba(201, 154, 46, 0.2);
+  color: #f2cf7c;
+  border-color: var(--flag);
+}
+
+.pill-flag {
+  background: rgba(110, 168, 254, 0.14);
+  color: var(--accent);
+  border-color: rgba(110, 168, 254, 0.45);
+}
+
 

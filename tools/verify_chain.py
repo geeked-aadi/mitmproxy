@@ -40,9 +40,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from gateway.audit import ChainManifest, verify_audit_dir  # noqa: E402
 from shared.audit_chain import ChainReport, verify_file  # noqa: E402
 
 DEFAULT_EVENTS = REPO_ROOT / "data" / "audit" / "events.jsonl"
+DEFAULT_MANIFEST = REPO_ROOT / "data" / "audit" / "chain_manifest.json"
 
 
 @dataclass(slots=True)
@@ -204,14 +206,29 @@ def compare_hashes(
 def verify(
     events_path: Path = DEFAULT_EVENTS,
     *,
+    manifest_path: Path | None = None,
     supabase_url: str = "",
     service_key: str = "",
     dsn: str = "",
 ) -> VerificationReport:
-    chain = verify_file(events_path)
+    effective_manifest = manifest_path or (events_path.parent / "chain_manifest.json")
+    if effective_manifest.is_file():
+        chain = verify_audit_dir(events_path, effective_manifest)
+        manifest = ChainManifest.load(effective_manifest)
+        records: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for seg in manifest.segments:
+            if seg.name in seen:
+                continue
+            seen.add(seg.name)
+            records.extend(load_records(events_path.parent / seg.name))
+        records.extend(load_records(events_path))
+    else:
+        chain = verify_file(events_path)
+        records = load_records(events_path)
+
     report = VerificationReport(chain=chain, events_path=str(events_path))
 
-    records = load_records(events_path)
     local_hashes = {
         str(record["request_id"]): str(record.get("audit_hash") or "")
         for record in records
@@ -222,10 +239,10 @@ def verify(
         return report
 
     try:
-        if dsn:
-            remote = fetch_remote_hashes_sql(dsn, local_hashes.keys())
-        elif supabase_url and service_key:
+        if supabase_url and service_key:
             remote = fetch_remote_hashes_rest(supabase_url, service_key, local_hashes.keys())
+        elif dsn:
+            remote = fetch_remote_hashes_sql(dsn, local_hashes.keys())
         else:
             return report
     except Exception as exc:  # noqa: BLE001 - cloud is optional, report it
@@ -274,15 +291,17 @@ def render_text(report: VerificationReport) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from gateway.config import read_secret_value
     from shared.env import load_env
 
     load_env()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--events", type=Path, default=DEFAULT_EVENTS)
+    parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--url", default=os.environ.get("SUPABASE_URL", ""))
     parser.add_argument(
         "--key",
-        default=os.environ.get("SUPABASE_SERVICE_KEY") or os.environ.get("SUPABASE_KEY", ""),
+        default=read_secret_value("SUPABASE_SERVICE_KEY") or read_secret_value("SUPABASE_KEY"),
     )
     parser.add_argument("--dsn", default=os.environ.get("SUPABASE_DB_URL", ""))
     parser.add_argument("--json", action="store_true", help="emit the full report as JSON")
@@ -291,7 +310,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.events.exists() and not args.events.is_absolute():
         args.events = REPO_ROOT / args.events
-    report = verify(args.events, supabase_url=args.url, service_key=args.key, dsn=args.dsn)
+    if args.manifest is not None and not args.manifest.exists() and not args.manifest.is_absolute():
+        args.manifest = REPO_ROOT / args.manifest
+    report = verify(
+        args.events,
+        manifest_path=args.manifest,
+        supabase_url=args.url,
+        service_key=args.key,
+        dsn=args.dsn,
+    )
     if args.json:
         print(json.dumps(report.to_dict(), indent=2))
     else:

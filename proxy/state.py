@@ -77,6 +77,10 @@ class ConversationState:
         """Pop and return all pending uploads associated with a flow ID."""
         return self._pending_uploads.pop(flow_id, [])
 
+    def has_pending_uploads(self, flow_id: str) -> bool:
+        """Return True if the flow has pending uploads awaiting response inspection."""
+        return bool(self._pending_uploads.get(flow_id))
+
     def register_presigned_upload(self, upload: PresignedUpload) -> None:
         """Register a presigned upload URL and allow TLS interception on its host."""
         host = upload.host.lower().split(":")[0].strip()

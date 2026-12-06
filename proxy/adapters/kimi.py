@@ -1,10 +1,11 @@
-"""Kimi web UI adapter (kimi.moonshot.cn, www.kimi.com, kimi.com)."""
+"""Kimi web UI adapter (kimi.moonshot.cn, www.kimi.com, kimi.com, www.kimi.ai, kimi.ai)."""
 
 from __future__ import annotations
 
 import json
 import re
 import struct
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -48,6 +49,30 @@ _KIMI_UPLOAD_RE = re.compile(
 _KIMI_PRESIGN_CONTROL_RE = re.compile(
     r"^/(?:api/pre-sign-url|api/file(?:/parse_process)?|apiv2/kimi\.gateway\.chat\.v1\.FileService/(?:GetPresignedUrl|CreateFile|ParseFile))/?$",
     re.IGNORECASE,
+)
+_KIMI_BENIGN_PREFIXES = (
+    "/apiv2/kimi.gateway.chat.v1.chatservice/listmessages",
+    "/apiv2/kimi.gateway.chat.v1.chatservice/listchats",
+    "/apiv2/kimi.gateway.chat.v1.chatservice/getchat",
+    "/apiv2/kimi.gateway.chat.v1.chatstatusservice/",
+    "/apiv2/kimi.gateway.chat.v1.kimiplusservice/",
+    "/apiv2/kimi.gateway.suggest.v1.",
+    "/apiv2/kimi.gateway.skill.v1.",
+    "/apiv2/kimi.gateway.project.v1.",
+    "/apiv2/kimi.gateway.pin.v1.",
+    "/apiv2/kimi.gateway.experiment.v1.",
+    "/apiv2/kimi.gateway.feed.v1.",
+    "/apiv2/kimi.gateway.feedback.v1.",
+    "/apiv2/kimi.gateway.membership.",
+    "/apiv2/kimi.gateway.notification.v1.",
+    "/apiv2/kimi.gateway.order.v1.",
+    "/apiv2/kimi.gateway.plugin.v1.",
+    "/apiv2/kimi.gateway.trigger.v1.",
+    "/apiv2/kimi.outbox.v1.",
+    "/api/v2/collect",
+    "/ccm/collect",
+    "/g/collect",
+    "/rmkt/collect",
 )
 
 
@@ -126,7 +151,9 @@ class KimiAdapter(SiteAdapter):
     """Adapter for kimi.moonshot.cn / kimi.com uploads, presigned URLs, and chat streams."""
 
     site: ClassVar[SiteName] = "api"
-    hosts: ClassVar[frozenset[str]] = frozenset({"kimi.moonshot.cn", "www.kimi.com", "kimi.com"})
+    hosts: ClassVar[frozenset[str]] = frozenset(
+        {"kimi.moonshot.cn", "www.kimi.com", "kimi.com", "www.kimi.ai", "kimi.ai"}
+    )
 
     def match(self, flow: http.HTTPFlow) -> bool:
         host = flow.request.pretty_host.lower()
@@ -155,6 +182,15 @@ class KimiAdapter(SiteAdapter):
             return False
         ct = flow.request.headers.get("content-type", "").lower()
         return "multipart/" not in ct and "application/octet-stream" not in ct
+
+    @classmethod
+    def is_benign_control(cls, flow: http.HTTPFlow) -> bool:
+        """Return True for Kimi UI metadata/listing/telemetry calls that are not prompts or uploads."""
+        host = flow.request.pretty_host.lower()
+        if host not in cls.hosts:
+            return False
+        path = request_path(flow).lower()
+        return any(path.startswith(p) for p in _KIMI_BENIGN_PREFIXES)
 
     @classmethod
     def extract_presign_request_meta(cls, flow: http.HTTPFlow) -> dict[str, Any]:
@@ -405,16 +441,77 @@ class KimiAdapter(SiteAdapter):
 
         if "connect+" in ct or "/apiv2/" in path:
             if "connect+" in ct:
-                frame1 = _encode_connect_frame(
-                    {
-                        "eventOffset": 1,
-                        "block": {"id": fake_id, "text": {"content": text}},
-                        "op": "set",
-                    }
-                )
-                frame2 = _encode_connect_frame({"done": {}})
-                trailer = _encode_connect_frame({}, flags=2)
-                body = frame1 + frame2 + trailer
+                req_frames = _decode_connect_frames(decode_request_body(flow.request))
+                req_obj = req_frames[0] if req_frames else {}
+                chat_id = str(req_obj.get("chat_id") or req_obj.get("chatId") or uuid4())
+                user_msg_id = str(uuid4())
+                asst_msg_id = fake_id
+                now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+                frames = [
+                    _encode_connect_frame(
+                        {
+                            "op": "set",
+                            "eventOffset": 1,
+                            "chat": {"id": chat_id, "name": "Security Gateway", "createTime": now_iso},
+                        }
+                    ),
+                    _encode_connect_frame(
+                        {
+                            "op": "set",
+                            "mask": "message",
+                            "eventOffset": 2,
+                            "message": {
+                                "id": user_msg_id,
+                                "parentId": chat_id,
+                                "role": "user",
+                                "status": "MESSAGE_STATUS_COMPLETED",
+                                "scenario": "SCENARIO_CHAT",
+                                "createTime": now_iso,
+                            },
+                        }
+                    ),
+                    _encode_connect_frame(
+                        {
+                            "op": "set",
+                            "mask": "message",
+                            "eventOffset": 3,
+                            "message": {
+                                "id": asst_msg_id,
+                                "parentId": user_msg_id,
+                                "role": "assistant",
+                                "status": "MESSAGE_STATUS_GENERATING",
+                                "scenario": "SCENARIO_CHAT",
+                                "createTime": now_iso,
+                                "isGoal": False,
+                            },
+                        }
+                    ),
+                    _encode_connect_frame(
+                        {
+                            "op": "set",
+                            "mask": "block.text",
+                            "eventOffset": 4,
+                            "block": {
+                                "id": "1",
+                                "parentId": "",
+                                "messageId": asst_msg_id,
+                                "text": {"content": text},
+                                "createTime": now_iso,
+                            },
+                        }
+                    ),
+                    _encode_connect_frame(
+                        {
+                            "op": "set",
+                            "mask": "message.status",
+                            "eventOffset": 5,
+                            "message": {"id": asst_msg_id, "status": "MESSAGE_STATUS_COMPLETED"},
+                        }
+                    ),
+                    _encode_connect_frame({"eventOffset": 6, "done": {}}),
+                    _encode_connect_frame({}, flags=2),
+                ]
+                body = b"".join(frames)
                 return http.Response.make(
                     200,
                     body,

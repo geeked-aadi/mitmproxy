@@ -394,3 +394,38 @@ def test_from_env_falls_back_to_supabase_db_url_without_rest(monkeypatch: pytest
     cfg = WorkerConfig.from_env()
     assert cfg.sql_dsn == "postgresql://postgres:pw@localhost:5432/postgres"
 
+
+def test_worker_from_gateway_config_and_sync_lag_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gw_yaml = tmp_path / "gateway.yaml"
+    key_file = tmp_path / "supa.key"
+    key_file.write_text("file-svc-key\n", encoding="utf-8")
+    gw_yaml.write_text(
+        f"""
+audit:
+  events_path: {tmp_path.as_posix()}/events.jsonl
+  spool_path: {tmp_path.as_posix()}/spool.jsonl
+  users_path: {tmp_path.as_posix()}/users.yaml
+sync:
+  state_path: {tmp_path.as_posix()}/state.json
+  batch_size: 17
+secrets:
+  supabase_service_key_file: {key_file.as_posix()}
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("SUPABASE_SERVICE_KEY", raising=False)
+    monkeypatch.delenv("SUPABASE_SERVICE_KEY_FILE", raising=False)
+    monkeypatch.delenv("SUPABASE_KEY", raising=False)
+    cfg = WorkerConfig.from_gateway_config(gw_yaml)
+    assert cfg.batch_size == 17
+    assert cfg.service_key == "file-svc-key"
+
+    write_events(cfg.events_path, [record("lag-1")])
+    sink = RecordingSink()
+    worker = SyncWorker(cfg, sink=sink)
+    worker.read_once()
+    worker.flush(force=True)
+    saved = json.loads(cfg.state_path.read_text(encoding="utf-8"))
+    assert saved["pending"] == 0
+    assert saved["sync_lag_ms"] is not None
+

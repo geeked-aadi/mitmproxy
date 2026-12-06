@@ -126,3 +126,64 @@ def test_load_records_skips_blank_and_bad_lines(tmp_path: Path) -> None:
     path = tmp_path / "events.jsonl"
     path.write_text('{"request_id": "a"}\n\nnot json\n{"request_id": "b"}\n', encoding="utf-8")
     assert [row["request_id"] for row in load_records(path)] == ["a", "b"]
+
+
+def test_verify_rotated_segments_and_cloud_comparison(tmp_path: Path, monkeypatch) -> None:
+    from gateway.audit import AuditLogger
+    import tools.verify_chain as module
+
+    events_path = tmp_path / "events.jsonl"
+    manifest_path = tmp_path / "chain_manifest.json"
+    audit = AuditLogger(
+        events_path=events_path,
+        spool_path=tmp_path / "spool.jsonl",
+        users_path=tmp_path / "users.yaml",
+        manifest_path=manifest_path,
+        rotate_max_records=2,
+        print_terminal=False,
+    )
+    all_rows = []
+    try:
+        for i in range(5):
+            all_rows.append(
+                audit.log_request(
+                    request_id=f"rot-{i}",
+                    ts="2026-12-05T12:00:00Z",
+                    client_ip="10.0.0.5",
+                    host="chatgpt.com",
+                    site="chatgpt",
+                    kind="prompt",
+                    file_meta=None,
+                    mode="ENFORCE",
+                    score=0.1,
+                    trust=0.6,
+                    tier0={"hit": False, "rules": []},
+                    tier1=0.1,
+                    tier2=None,
+                    signals=[],
+                    verdict="ALLOW",
+                    action="forward",
+                    latency_ms=5.0,
+                    reason="clean",
+                    bad_credit=0.0,
+                    bad_credit_delta=0.0,
+                )
+            )
+    finally:
+        audit.close()
+
+    monkeypatch.setattr(
+        module,
+        "fetch_remote_hashes_rest",
+        lambda url, key, rids: {r["request_id"]: r["audit_hash"] for r in all_rows},
+    )
+    report = verify(
+        events_path,
+        manifest_path=manifest_path,
+        supabase_url="https://demo.supabase.co",
+        service_key="svc",
+    )
+    assert report.ok, [issue.detail for issue in report.chain.issues]
+    assert report.chain.total == 5
+    assert report.compared == 5
+    assert report.mismatches == []
