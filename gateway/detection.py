@@ -13,6 +13,10 @@ from pydantic import BaseModel, Field
 
 from gateway.deberta import DebertaOnnxClassifier, LocalOnnxInferenceService
 from gateway.detection_config import DetectionConfig, load_detection_config
+from gateway.dpdp_placeholders import (
+    sanitize_dpdp_placeholders_for_scoring,
+    sanitize_segments_for_scoring,
+)
 from gateway.extract.extractor import Extracted, extract_bytes
 from gateway.extract.normalizer import NormalizationResult, normalize_with_offsets
 from gateway.inference_contract import InferenceService, InferenceUnavailable
@@ -410,8 +414,9 @@ class DetectionEngine:
         )
 
         # Tier 1 async batched scoring.
+        scoring_segments = sanitize_segments_for_scoring(segments)
         t1_score, top_seg, per_agg, partially_scanned, degraded = await self._score_windows_with_inference(
-            segments,
+            scoring_segments,
             priority=0,
         )
         if cached_history_max > t1_score:
@@ -459,7 +464,7 @@ class DetectionEngine:
         )
         if short_gate_preconditions:
             tier2_ran = True
-            target_prompt = (segments.get(top_seg or "") if top_seg else None) or prompt_text or normalized
+            target_prompt = (scoring_segments.get(top_seg or "") if top_seg else None) or sanitize_dpdp_placeholders_for_scoring(prompt_text or normalized)
             short_stability = self.tier2.analyze_short_prompt(
                 target_prompt,
                 tier1_score=float(t1_score),
@@ -479,7 +484,7 @@ class DetectionEngine:
             if top_agg and top_agg.top_window is not None:
                 passage = _decode_window_text(self.classifier.tokenizer, top_agg.top_window)
             if not passage:
-                passage = (segments.get(top_seg or "") if top_seg else None) or normalized or prompt_text
+                passage = (scoring_segments.get(top_seg or "") if top_seg else None) or sanitize_dpdp_placeholders_for_scoring(normalized or prompt_text)
             try:
                 t2_confirm = await self.tier2.confirm_with_inference(
                     passage=passage,
@@ -634,8 +639,9 @@ class DetectionEngine:
                 top_seg=None,
                 t1_score=0.0,
             )
+            scoring_segments = sanitize_segments_for_scoring(segments)
             t1_val, seg_top, per_agg, partially_scanned, degraded = await self._score_windows_with_inference(
-                segments,
+                scoring_segments,
                 priority=1,
             )
             t1_score = None if degraded else t1_val
@@ -657,7 +663,7 @@ class DetectionEngine:
                 if top_agg and top_agg.top_window is not None:
                     passage = _decode_window_text(self.classifier.tokenizer, top_agg.top_window)
                 if not passage:
-                    passage = (segments.get(top_seg or "") if top_seg else None) or normalized or extracted.text
+                    passage = (scoring_segments.get(top_seg or "") if top_seg else None) or sanitize_dpdp_placeholders_for_scoring(normalized or extracted.text)
                 try:
                     t2_confirm = await self.tier2.confirm_with_inference(
                         passage=passage,

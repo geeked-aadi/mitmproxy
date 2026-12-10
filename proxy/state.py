@@ -151,6 +151,14 @@ class ConversationState:
         """Look up an unlinked name-keyed FileFault for (client_ip, site, file_name)."""
         return self._unlinked_name_faults.get((client_ip, site, file_name))
 
+    def get_unlinked_faults_for_client(self, client_ip: str, site: str) -> list[FileFault]:
+        """Return all unlinked FileFaults recorded for (client_ip, site)."""
+        return [
+            fault
+            for (cip, s, _fname), fault in self._unlinked_name_faults.items()
+            if cip == client_ip and s == site
+        ]
+
     def is_file_blocked(self, file_id: str) -> bool:
         """Return True if the given site file_id was blocked/faulty during upload scanning."""
         return bool(file_id) and (

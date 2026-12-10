@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
+.venv-dpdp/
 .venv-ref/
 venv/
 .pytest_cache/
@@ -30,6 +31,7 @@ proxy/certs/
 data/audit/*.jsonl
 data/audit/*.json
 data/sync/
+data/dpdp/
 data/eval/
 data/.tmp/
 models/

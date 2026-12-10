@@ -1,0 +1,134 @@
+"""Official Google GenAI (google-genai) client wrapper for sanitized prompts only."""
+
+import logging
+import os
+from typing import Optional
+
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
+
+from config import settings
+from llm.exceptions import (
+    LLMConfigurationError,
+    LLMEmptyResponseError,
+    LLMModelUnavailableError,
+    LLMNetworkError,
+    LLMProviderError,
+    LLMRateLimitError,
+    LLMServiceUnavailableError,
+    LLMTimeoutError,
+)
+
+logger = logging.getLogger("privacy_gateway.gemini")
+
+
+class GeminiClient:
+    """Thin, safe wrapper around google.genai.Client for sanitized outbound prompts."""
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model_name: Optional[str] = None,
+        timeout_seconds: Optional[float] = None,
+    ) -> None:
+        self._api_key = (
+            api_key if api_key is not None else os.getenv("GEMINI_API_KEY", settings.gemini_api_key)
+        ).strip()
+        self.model_name = (
+            model_name
+            if model_name is not None
+            else os.getenv("GEMINI_MODEL", settings.gemini_model)
+        ).strip() or "gemini-3.8-flash"
+        self.timeout_seconds = (
+            timeout_seconds if timeout_seconds is not None else settings.gemini_timeout_seconds
+        )
+        self._client: Optional[genai.Client] = None
+
+        if self._api_key:
+            self._client = self._build_client(self._api_key, self.timeout_seconds)
+            logger.info("GeminiClient configured | model=%s", self.model_name)
+        else:
+            logger.warning("GeminiClient initialized without GEMINI_API_KEY; generation disabled until configured")
+
+    @staticmethod
+    def _build_client(api_key: str, timeout_seconds: float) -> genai.Client:
+        timeout_ms = max(1000, int(timeout_seconds * 1000))
+        return genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=timeout_ms),
+        )
+
+    @property
+    def is_configured(self) -> bool:
+        """Return True if a non-empty API key is configured."""
+        return bool(self._api_key)
+
+    def _sanitize_error_text(self, raw_message: str) -> str:
+        """Strip any accidental API key occurrence from upstream error strings."""
+        cleaned = raw_message
+        if self._api_key and self._api_key in cleaned:
+            cleaned = cleaned.replace(self._api_key, "[REDACTED_KEY]")
+        return cleaned
+
+    def generate_content(self, sanitized_prompt: str) -> str:
+        """Send ONLY sanitized text to the configured Gemini model and return generated text."""
+        if not sanitized_prompt or not sanitized_prompt.strip():
+            raise ValueError("Sanitized prompt must not be empty.")
+
+        if not self._api_key:
+            raise LLMConfigurationError(
+                "GEMINI_API_KEY is not configured. Set it in .env before calling /api/generate."
+            )
+
+        if self._client is None:
+            self._client = self._build_client(self._api_key, self.timeout_seconds)
+
+        try:
+            response = self._client.models.generate_content(
+                model=self.model_name,
+                contents=sanitized_prompt,
+            )
+        except genai_errors.APIError as exc:
+            status_code = getattr(exc, "code", None)
+            safe_msg = self._sanitize_error_text(str(exc))
+            logger.error("Gemini APIError | status_code=%s | model=%s", status_code, self.model_name)
+
+            if status_code in (401, 403):
+                raise LLMConfigurationError("Gemini API authentication failed. Check GEMINI_API_KEY.") from exc
+            if status_code == 404:
+                raise LLMModelUnavailableError(
+                    f"Configured Gemini model '{self.model_name}' is unavailable."
+                ) from exc
+            if status_code == 429:
+                raise LLMRateLimitError("Gemini API rate limit or quota exceeded.") from exc
+            if status_code == 503:
+                raise LLMServiceUnavailableError(
+                    "Gemini provider is temporarily unavailable due to high demand. Please try again later."
+                ) from exc
+            if status_code in (408, 504):
+                raise LLMTimeoutError("Gemini API request timed out.") from exc
+            if status_code is not None and status_code >= 500:
+                raise LLMProviderError("Gemini API server error occurred.") from exc
+            raise LLMProviderError(f"Gemini API request failed: {safe_msg[:200]}") from exc
+        except TimeoutError as exc:
+            logger.error("Gemini request timed out | model=%s", self.model_name)
+            raise LLMTimeoutError("Gemini API request timed out.") from exc
+        except OSError as exc:
+            logger.error("Network error calling Gemini | model=%s | err=%s", self.model_name, type(exc).__name__)
+            raise LLMNetworkError("Network failure while contacting Gemini API.") from exc
+        except Exception as exc:
+            err_name = type(exc).__name__
+            if "Timeout" in err_name:
+                raise LLMTimeoutError("Gemini API request timed out.") from exc
+            if "Connect" in err_name or "Network" in err_name:
+                raise LLMNetworkError("Network failure while contacting Gemini API.") from exc
+            logger.error("Unexpected Gemini error | type=%s", err_name)
+            raise LLMProviderError(f"Unexpected Gemini error ({err_name}).") from exc
+
+        generated_text = getattr(response, "text", None)
+        if not generated_text or not str(generated_text).strip():
+            logger.warning("Gemini returned an empty response | model=%s", self.model_name)
+            raise LLMEmptyResponseError("Gemini returned an empty response.")
+
+        return str(generated_text)

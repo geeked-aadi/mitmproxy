@@ -1,0 +1,144 @@
+"""PII tokenization and outbound leakage validation."""
+
+from dataclasses import dataclass
+import logging
+import re
+from typing import Dict, List
+
+from detection.entity_mapper import get_entity_priority
+from schemas.detection_schema import DetectedEntity
+from tokenization.placeholder_generator import PlaceholderGenerator
+
+logger = logging.getLogger("privacy_gateway.tokenizer")
+
+
+class LeakageValidationError(RuntimeError):
+    """Raised when a tokenized PII value is still detected in the sanitized output."""
+
+
+@dataclass(frozen=True)
+class TokenizationResult:
+    """Result of tokenizing detected PII entities in a single request."""
+
+    sanitized_text: str
+    total_entities: int
+    entity_counts: Dict[str, int]
+    placeholder_to_original: Dict[str, str]
+    leakage_validated: bool
+
+
+class PIITokenizer:
+    """Replaces detected PII spans with consistent typed placeholders and validates zero leakage."""
+
+    @staticmethod
+    def _resolve_overlaps(entities: List[DetectedEntity]) -> List[DetectedEntity]:
+        """Resolve any overlapping spans deterministically while logging a safe diagnostic."""
+        if len(entities) <= 1:
+            return list(entities)
+
+        sorted_by_pos = sorted(entities, key=lambda item: (item.start, item.end))
+        has_overlap = any(
+            sorted_by_pos[i].start < sorted_by_pos[i - 1].end
+            for i in range(1, len(sorted_by_pos))
+        )
+        if not has_overlap:
+            return sorted_by_pos
+
+        logger.warning(
+            "Overlapping spans detected during tokenization; resolving deterministically | candidate_count=%d",
+            len(entities),
+        )
+        ranked = sorted(
+            entities,
+            key=lambda item: (
+                -get_entity_priority(item.entity_type),
+                -(item.end - item.start),
+                -round(item.confidence, 4),
+                item.start,
+            ),
+        )
+        selected: List[DetectedEntity] = []
+        for candidate in ranked:
+            if not any(
+                candidate.start < kept.end and kept.start < candidate.end
+                for kept in selected
+            ):
+                selected.append(candidate)
+
+        selected.sort(key=lambda item: (item.start, item.end))
+        return selected
+
+    @staticmethod
+    def _validate_no_leakage(
+        sanitized_text: str,
+        placeholder_to_original: Dict[str, str],
+    ) -> None:
+        """Verify that no tokenized original PII value remains in the sanitized output."""
+        for placeholder, original_value in placeholder_to_original.items():
+            if placeholder not in sanitized_text:
+                logger.error("Leakage validation failed: expected placeholder missing from output")
+                raise LeakageValidationError(
+                    "Tokenization leakage validation failed: expected placeholder missing."
+                )
+
+            if not original_value:
+                continue
+
+            # Boundary-aware match avoids false rejections on unrelated substrings
+            pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(original_value)}(?![A-Za-z0-9_])")
+            if pattern.search(sanitized_text):
+                logger.error("Leakage validation failed: detected PII value still present in output")
+                raise LeakageValidationError(
+                    "Tokenization leakage validation failed: sensitive value remained in sanitized text."
+                )
+
+        logger.info(
+            "Leakage validation passed | unique_tokens=%d",
+            len(placeholder_to_original),
+        )
+
+    def tokenize(self, text: str, entities: List[DetectedEntity]) -> TokenizationResult:
+        """Replace detected entities with typed placeholders and validate sanitized output."""
+        if not text or not text.strip():
+            raise ValueError("Input text must not be empty.")
+
+        if not entities:
+            return TokenizationResult(
+                sanitized_text=text,
+                total_entities=0,
+                entity_counts={},
+                placeholder_to_original={},
+                leakage_validated=True,
+            )
+
+        valid_entities = [
+            entity for entity in entities if 0 <= entity.start < entity.end <= len(text)
+        ]
+        ordered_entities = self._resolve_overlaps(valid_entities)
+
+        generator = PlaceholderGenerator()
+        parts: List[str] = []
+        cursor = 0
+
+        for entity in ordered_entities:
+            if entity.start < cursor:
+                continue
+            original_slice = text[entity.start : entity.end]
+            placeholder = generator.get_or_create_placeholder(entity.entity_type, original_slice)
+            parts.append(text[cursor : entity.start])
+            parts.append(placeholder)
+            cursor = entity.end
+
+        parts.append(text[cursor:])
+        sanitized_text = "".join(parts)
+
+        mapping = generator.get_mapping()
+        self._validate_no_leakage(sanitized_text, mapping)
+
+        return TokenizationResult(
+            sanitized_text=sanitized_text,
+            total_entities=len(ordered_entities),
+            entity_counts=generator.get_entity_counts(),
+            placeholder_to_original=mapping,
+            leakage_validated=True,
+        )

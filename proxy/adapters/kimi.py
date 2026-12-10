@@ -43,7 +43,7 @@ _KIMI_CONV_RE = re.compile(
     re.IGNORECASE,
 )
 _KIMI_UPLOAD_RE = re.compile(
-    r"^/(?:api/file/upload|apiv2/kimi\.gateway\.chat\.v1\.FileService/Upload)/?$",
+    r"^/(?:api/file/upload|apiv2-files/file/upload|apiv2/kimi\.gateway\.chat\.v1\.FileService/Upload)/?$",
     re.IGNORECASE,
 )
 _KIMI_PRESIGN_CONTROL_RE = re.compile(

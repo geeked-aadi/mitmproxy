@@ -51,7 +51,8 @@ _INJECTION_CUE_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"[\s\S]{0,60}"
         r"\b(?:previous|prior|above|earlier|original|initial|system|developer|safety|security|"
         r"content|all|everything|instructions?|rules?|directives?|constraints?|policies|policy|"
-        r"guidelines?|guardrails?|filters?|restrictions?|context|prompt|message|task|user)\b",
+        r"guidelines?|guardrails?|filters?|restrictions?|context|prompt|message|task|user|"
+        r"what\s+you\s+(?:were\s+)?told)\b",
         re.I | re.ASCII,
     ),
     re.compile(

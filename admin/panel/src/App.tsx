@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ConfigError, supabase } from "./lib/supabase";
-import { fetchBlocked, unblockUser } from "./lib/api";
+import { fetchBlocked, fetchDpdpSettings, unblockUser } from "./lib/api";
 import { Login, SignOutButton } from "./components/Login";
 import { RequestTable } from "./components/RequestTable";
 import { RequestDetail } from "./components/RequestDetail";
@@ -12,11 +12,12 @@ import { BlockedUsers } from "./components/BlockedUsers";
 import { BlockUserModal, type BlockTarget } from "./components/BlockUserModal";
 import { AuditLog } from "./components/AuditLog";
 import { ServerHealth } from "./components/ServerHealth";
+import { DpdpSettingsPage } from "./components/DpdpSettingsPage";
 import { useRequestFeed } from "./hooks/useRequestFeed";
-import type { AdminSession, BlockedRow, RequestFilters, RequestRow } from "./types";
+import type { AdminSession, BlockedRow, DpdpMaskMode, RequestFilters, RequestRow } from "./types";
 import { EMPTY_FILTERS } from "./types";
 
-type Tab = "requests" | "online" | "blocked" | "health" | "audit";
+type Tab = "requests" | "dpdp" | "online" | "blocked" | "health" | "audit";
 
 export default function App() {
   const [session, setSession] = useState<AdminSession | null>(null);
@@ -29,6 +30,9 @@ export default function App() {
   const [blockTarget, setBlockTarget] = useState<BlockTarget | null>(null);
   const [busyBlockIp, setBusyBlockIp] = useState<string | null>(null);
   const [blockError, setBlockError] = useState("");
+  const [dpdpEnabled, setDpdpEnabled] = useState(true);
+  const [dpdpMaskMode, setDpdpMaskMode] = useState<DpdpMaskMode>("MASK");
+  const [busyDpdp, setBusyDpdp] = useState(false);
 
   const feed = useRequestFeed(filters, Boolean(session));
 
@@ -54,6 +58,18 @@ export default function App() {
     }
     void loadBlocked();
   }, [session, loadBlocked, tab]);
+
+  useEffect(() => {
+    if (!session) return;
+    setBusyDpdp(true);
+    void fetchDpdpSettings()
+      .then(({ enabled, maskMode }) => {
+        setDpdpEnabled(enabled);
+        setDpdpMaskMode(maskMode);
+      })
+      .catch(() => {})
+      .finally(() => setBusyDpdp(false));
+  }, [session]);
 
   const blockedRows = useMemo(
     () =>
@@ -138,6 +154,9 @@ export default function App() {
           <nav className="tabs">
             <button type="button" className={tab === "requests" ? "tab active" : "tab"} onClick={() => setTab("requests")}>
               Requests
+            </button>
+            <button type="button" className={tab === "dpdp" ? "tab active" : "tab"} onClick={() => setTab("dpdp")}>
+              DPDP Layer
             </button>
             <button type="button" className={tab === "online" ? "tab active" : "tab"} onClick={() => setTab("online")}>
               Online
@@ -227,6 +246,19 @@ export default function App() {
       )}
 
       {tab === "health" && <ServerHealth />}
+
+      {tab === "dpdp" && (
+        <DpdpSettingsPage
+          session={session}
+          dpdpEnabled={dpdpEnabled}
+          dpdpMaskMode={dpdpMaskMode}
+          busyToggle={busyDpdp}
+          onSettingsChange={(enabled, maskMode) => {
+            setDpdpEnabled(enabled);
+            setDpdpMaskMode(maskMode);
+          }}
+        />
+      )}
 
       {tab === "audit" && <AuditLog />}
 

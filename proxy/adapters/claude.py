@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from proxy.state import ConversationState
 
 _CLAUDE_UPLOAD_RE = re.compile(
-    r"^/api/(?:organizations/[^/]+/|[^/]+/)?(?:upload|convert_document)/?$",
+    r"^/api/(?:organizations/[^/]+/(?:(?:chat_)?conversations/[^/]+/)?|[^/]+/)?(?:upload|convert_document|wiggle/upload[-_]file)/?$",
     re.IGNORECASE,
 )
 _CLAUDE_CONV_RE = re.compile(
@@ -142,21 +142,28 @@ class ClaudeAdapter(SiteAdapter):
                         if isinstance(txt, str) and txt:
                             history.append(HistoryItem(role=role, text=txt))
 
-        files_field = data.get("files")
-        if isinstance(files_field, list):
-            for f in files_field:
-                if isinstance(f, str) and f:
-                    file_ids.append(f)
-                elif isinstance(f, dict):
-                    fid = f.get("file_uuid") or f.get("uuid") or f.get("id")
-                    if isinstance(fid, str) and fid:
-                        file_ids.append(fid)
+        for fkey in ("files", "wiggle_files", "files_v2"):
+            files_field = data.get(fkey)
+            if isinstance(files_field, list):
+                for f in files_field:
+                    if isinstance(f, str) and f:
+                        file_ids.append(f)
+                    elif isinstance(f, dict):
+                        fid = f.get("file_uuid") or f.get("uuid") or f.get("id") or f.get("path") or f.get("file_name")
+                        if isinstance(fid, str) and fid:
+                            file_ids.append(fid)
 
         attachments = data.get("attachments")
         if isinstance(attachments, list):
             for att in attachments:
                 if isinstance(att, dict):
-                    fid = att.get("file_uuid") or att.get("id")
+                    fid = (
+                        att.get("file_uuid")
+                        or att.get("uuid")
+                        or att.get("id")
+                        or att.get("path")
+                        or att.get("file_name")
+                    )
                     if isinstance(fid, str) and fid:
                         file_ids.append(fid)
                     extracted = att.get("extracted_content")
@@ -233,6 +240,25 @@ class ClaudeAdapter(SiteAdapter):
         if modified:
             set_json_request_body(flow, data)
         return modified
+
+    def extract_upload_file_ids(self, flow: http.HTTPFlow) -> list[str]:
+        if flow.response is None:
+            return []
+        from proxy.adapters.base import decode_response_body
+
+        try:
+            body = decode_response_body(flow.response)
+            data = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return []
+        if not isinstance(data, dict):
+            return []
+        found: list[str] = []
+        for key in ("file_id", "file_uuid", "uuid", "id", "path"):
+            val = data.get(key)
+            if isinstance(val, str) and val and val not in found:
+                found.append(val)
+        return found
 
     def reply(
         self,

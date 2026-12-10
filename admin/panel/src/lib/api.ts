@@ -9,6 +9,8 @@ import type {
   AdminSession,
   BlockedRow,
   CreditEvent,
+  DpdpEventRow,
+  DpdpMaskMode,
   FlagRow,
   GatewayStatusRow,
   RequestFilters,
@@ -377,4 +379,93 @@ export function subscribeRealtime(handlers: RealtimeHandlers): () => void {
 
 export function verdictClass(verdict: Verdict): string {
   return verdict === "BLOCK" ? "v-block" : verdict === "FLAG" ? "v-flag" : "v-allow";
+}
+
+export async function fetchDpdpSettings(): Promise<{ enabled: boolean; maskMode: DpdpMaskMode }> {
+  const { data, error } = await supabase()
+    .from("app_settings")
+    .select("key,value")
+    .in("key", ["dpdp_enabled", "dpdp_mask_mode"]);
+  if (error) throw new Error(error.message);
+  let enabled = true;
+  let maskMode: DpdpMaskMode = "MASK";
+  for (const row of data ?? []) {
+    if (row.key === "dpdp_enabled") {
+      if (typeof row.value === "boolean") enabled = row.value;
+      else if (typeof row.value === "string") enabled = row.value.toLowerCase() !== "false";
+    } else if (row.key === "dpdp_mask_mode" && typeof row.value === "string") {
+      const up = row.value.trim().toUpperCase().replace(/^"|"$/g, "");
+      if (up === "MASK" || up === "TOKENIZE") maskMode = up;
+    }
+  }
+  return { enabled, maskMode };
+}
+
+export async function setDpdpEnabled(enabled: boolean, session: AdminSession): Promise<void> {
+  const { error } = await supabase()
+    .from("app_settings")
+    .upsert(
+      {
+        key: "dpdp_enabled",
+        value: enabled,
+        updated_at: new Date().toISOString(),
+        updated_by: session.userId,
+      },
+      { onConflict: "key" },
+    );
+  if (error) throw new Error(error.message);
+  await logAdminAction(session, "update_settings", {
+    note: `dpdp_enabled = ${enabled}`,
+    metadata: { key: "dpdp_enabled", value: enabled },
+  });
+}
+
+export async function setDpdpMaskMode(maskMode: DpdpMaskMode, session: AdminSession): Promise<void> {
+  const { error } = await supabase()
+    .from("app_settings")
+    .upsert(
+      {
+        key: "dpdp_mask_mode",
+        value: maskMode,
+        updated_at: new Date().toISOString(),
+        updated_by: session.userId,
+      },
+      { onConflict: "key" },
+    );
+  if (error) throw new Error(error.message);
+  await logAdminAction(session, "update_settings", {
+    note: `dpdp_mask_mode = ${maskMode}`,
+    metadata: { key: "dpdp_mask_mode", value: maskMode },
+  });
+}
+
+export async function fetchDpdpEvents(limit = 150): Promise<DpdpEventRow[]> {
+  const { data, error } = await supabase()
+    .from("dpdp_events")
+    .select("*")
+    .order("ts", { ascending: false })
+    .limit(limit);
+  if (error) throw new Error(error.message);
+  return (data ?? []) as DpdpEventRow[];
+}
+
+export function subscribeDpdpEvents(onEvent: (row: DpdpEventRow) => void): () => void {
+  const client = supabase();
+  realtimeChannelSeq += 1;
+  const channel: RealtimeChannel = client
+    .channel(`dpdp-events-${realtimeChannelSeq}`)
+    .on(
+      "postgres_changes",
+      { event: "INSERT", schema: "public", table: "dpdp_events" },
+      (payload) => onEvent(payload.new as DpdpEventRow),
+    )
+    .on(
+      "postgres_changes",
+      { event: "UPDATE", schema: "public", table: "dpdp_events" },
+      (payload) => onEvent(payload.new as DpdpEventRow),
+    )
+    .subscribe();
+  return () => {
+    void client.removeChannel(channel);
+  };
 }

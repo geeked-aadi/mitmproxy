@@ -1,0 +1,84 @@
+{
+  "policy_version": "2026.11.1",
+  "default_action": "BLOCK",
+  "default_ttl_seconds": 900,
+  "purposes": {
+    "GENERAL": {
+      "mapping_ttl_seconds": 900,
+      "rules": {
+        "PERSON": "TOKENIZE",
+        "AADHAAR": "TOKENIZE",
+        "PAN": "TOKENIZE",
+        "GSTIN": "TOKENIZE",
+        "EMAIL": "TOKENIZE",
+        "PHONE": "TOKENIZE",
+        "LOAN_AMOUNT": "ALLOW",
+        "ANNUAL_INCOME": "ALLOW",
+        "ADDRESS": "TOKENIZE",
+        "LOCATION": "TOKENIZE",
+        "CREDIT_CARD": "TOKENIZE",
+        "IP_ADDRESS": "TOKENIZE",
+        "URL": "TOKENIZE",
+        "IBAN": "TOKENIZE",
+        "LOAN_AMOUNT": "ALLOW",
+        "ANNUAL_INCOME": "ALLOW"
+      }
+    },
+    "KYC": {
+      "mapping_ttl_seconds": 300,
+      "rules": {
+        "PERSON": "TOKENIZE",
+        "AADHAAR": "TOKENIZE",
+        "PAN": "TOKENIZE",
+        "VOTER_ID": "TOKENIZE",
+        "PASSPORT": "TOKENIZE",
+        "ADDRESS": "TOKENIZE",
+        "LOCATION": "TOKENIZE",
+        "EMAIL": "TOKENIZE",
+        "PHONE": "TOKENIZE",
+        "LOAN_AMOUNT": "ALLOW",
+        "ANNUAL_INCOME": "ALLOW"
+      }
+    },
+    "LOAN_PROCESSING": {
+      "mapping_ttl_seconds": 600,
+      "rules": {
+        "PERSON": "TOKENIZE",
+        "PAN": "TOKENIZE",
+        "AADHAAR": "MASK",
+        "GSTIN": "TOKENIZE",
+        "ADDRESS": "TOKENIZE",
+        "LOCATION": "TOKENIZE",
+        "EMAIL": "TOKENIZE",
+        "PHONE": "TOKENIZE",
+        "LOAN_AMOUNT": "ALLOW",
+        "ANNUAL_INCOME": "ALLOW"
+      }
+    },
+    "CUSTOMER_SUPPORT": {
+      "mapping_ttl_seconds": 300,
+      "rules": {
+        "PERSON": "TOKENIZE",
+        "EMAIL": "TOKENIZE",
+        "PHONE": "MASK",
+        "LOCATION": "ALLOW",
+        "AADHAAR": "BLOCK",
+        "PAN": "BLOCK"
+      }
+    },
+    "INSURANCE": {
+      "mapping_ttl_seconds": 600,
+      "rules": {
+        "PERSON": "TOKENIZE",
+        "PAN": "TOKENIZE",
+        "AADHAAR": "MASK",
+        "ADDRESS": "TOKENIZE",
+        "LOCATION": "TOKENIZE",
+        "EMAIL": "TOKENIZE",
+        "PHONE": "TOKENIZE",
+        "LOAN_AMOUNT": "ALLOW",
+        "ANNUAL_INCOME": "ALLOW"
+      }
+    }
+  }
+}

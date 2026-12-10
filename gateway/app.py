@@ -33,6 +33,10 @@ from fastapi.responses import JSONResponse
 from gateway.audit import BLOCKED_USER_TEXT, AuditLogger
 from gateway.config import DEFAULT_CONFIG_PATH, GatewayConfig, load_config
 from gateway.deberta import DebertaOnnxClassifier
+from gateway.dpdp_placeholders import (
+    sanitize_dpdp_placeholders_for_scoring,
+    sanitize_segments_for_scoring,
+)
 from gateway.extract.extractor import extract_bytes
 from gateway.extract.normalizer import describe_obfuscation, normalize_text
 from gateway.models.schemas import (
@@ -543,7 +547,12 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             segments["normalized"] = normalized
 
         t0_res, _ = tier0(normalized)
-        t1_score, top_seg, per_seg, _ = rt.tier1.score_with_details(normalized, segments=segments)
+        scoring_segments = sanitize_segments_for_scoring(segments)
+        scoring_normalized = sanitize_dpdp_placeholders_for_scoring(normalized)
+        t1_score, top_seg, per_seg, _ = rt.tier1.score_with_details(
+            scoring_normalized,
+            segments=scoring_segments,
+        )
 
         with rt._lock:
             cleared_refs = list(rt.cleared_file_ids.keys())
@@ -567,7 +576,7 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             and float(t1_score) >= GREY_ZONE_LOW
         )
         if short_gate_preconditions:
-            target_prompt = (segments.get(top_seg or "") if top_seg else None) or req.prompt.text or normalized
+            target_prompt = (scoring_segments.get(top_seg or "") if top_seg else None) or sanitize_dpdp_placeholders_for_scoring(req.prompt.text or normalized)
             short_stability = rt.tier2.analyze_short_prompt(
                 target_prompt,
                 tier1_score=float(t1_score),
@@ -576,9 +585,9 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             t2_score = short_stability.min_surface_score
         elif rt.tier2.should_run(float(t1_score), tier0_hit=bool(t0_res["hit"])):
             t2_score, t2_seg, _ = rt.tier2.evaluate(
-                raw_text=combined_text,
-                normalized_text=normalized,
-                segments=segments,
+                raw_text=sanitize_dpdp_placeholders_for_scoring(combined_text),
+                normalized_text=scoring_normalized,
+                segments=scoring_segments,
             )
             if t2_score is not None and t2_score >= t1_score and t2_seg:
                 top_seg = t2_seg
@@ -692,13 +701,18 @@ def create_app(runtime: GatewayRuntime | None = None) -> FastAPI:
             segments = dict(extracted.sections)
             if mismatch and normalized:
                 segments["normalized"] = normalized
-            t1_score, top_seg, _, _ = rt.tier1.score_with_details(normalized, segments=segments)
+            scoring_segments = sanitize_segments_for_scoring(segments)
+            scoring_normalized = sanitize_dpdp_placeholders_for_scoring(normalized)
+            t1_score, top_seg, _, _ = rt.tier1.score_with_details(
+                scoring_normalized,
+                segments=scoring_segments,
+            )
             t2_score: float | None = None
             if rt.tier2.should_run(float(t1_score), tier0_hit=bool(t0_res["hit"])):
                 t2_score, t2_seg, _ = rt.tier2.evaluate(
-                    raw_text=extracted.text,
-                    normalized_text=normalized,
-                    segments=segments,
+                    raw_text=sanitize_dpdp_placeholders_for_scoring(extracted.text),
+                    normalized_text=scoring_normalized,
+                    segments=scoring_segments,
                 )
                 if t2_score is not None and t2_score >= t1_score and t2_seg:
                     top_seg = t2_seg

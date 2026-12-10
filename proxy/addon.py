@@ -47,6 +47,7 @@ from proxy.models import (  # noqa: E402
     ScanResponse,
     VerdictDirective,
     build_prompt_fault_directive,
+    clean_mime_type,
     format_flagged_reply,
     new_request_id,
 )
@@ -172,11 +173,11 @@ def _looks_like_upload(flow: http.HTTPFlow, adapter: SiteAdapter | None = None) 
             pass
 
     method = flow.request.method.upper()
+    ct = flow.request.headers.get("content-type", "").lower()
     if method == "PUT":
-        return True
+        return "application/json" not in ct
     if method in ("GET", "HEAD", "OPTIONS", "DELETE") and not flow.request.raw_content:
         return False
-    ct = flow.request.headers.get("content-type", "").lower()
     if "multipart/form-data" in ct or "application/octet-stream" in ct or "application/pdf" in ct:
         return True
     if flow.request.headers.get("x-goog-upload-command"):
@@ -536,6 +537,21 @@ class PromptInjectionAddon:
         if flow.metadata.get("proxy_oversized") or raw_len > self.config.max_body_bytes:
             reason = f"unscanned: body size {raw_len} exceeds limit {self.config.max_body_bytes}"
             if is_upload:
+                u_name: str | None = None
+                u_mime: str | None = None
+                ct_raw = flow.request.headers.get("content-type", "")
+                if "multipart/" in ct_raw.lower() and flow.request.raw_content:
+                    try:
+                        from proxy.body import decode_request_body, parse_multipart_body
+
+                        parts = parse_multipart_body(ct_raw, decode_request_body(flow.request))
+                        for part in parts:
+                            if part.filename or part.field_name in ("file", "upload", "document", "data"):
+                                u_name = part.filename or "upload.bin"
+                                u_mime = clean_mime_type(part.content_type)
+                                break
+                    except Exception:
+                        pass
                 await self._defer_unscanned_upload(
                     flow=flow,
                     client_ip=client_ip,
@@ -543,6 +559,8 @@ class PromptInjectionAddon:
                     site=site,
                     reason=reason,
                     size=raw_len,
+                    file_name=u_name,
+                    mime=u_mime,
                 )
                 return
             await self._apply_fail_policy(
@@ -572,6 +590,21 @@ class PromptInjectionAddon:
                 return
             reason = f"unscanned: unrecognised request {flow.request.method} {path}"
             if is_upload:
+                u_name: str | None = None
+                u_mime: str | None = None
+                ct_raw = flow.request.headers.get("content-type", "")
+                if "multipart/" in ct_raw.lower() and flow.request.raw_content:
+                    try:
+                        from proxy.body import decode_request_body, parse_multipart_body
+
+                        parts = parse_multipart_body(ct_raw, decode_request_body(flow.request))
+                        for part in parts:
+                            if part.filename or part.field_name in ("file", "upload", "document", "data"):
+                                u_name = part.filename or "upload.bin"
+                                u_mime = clean_mime_type(part.content_type)
+                                break
+                    except Exception:
+                        pass
                 await self._defer_unscanned_upload(
                     flow=flow,
                     client_ip=client_ip,
@@ -579,6 +612,8 @@ class PromptInjectionAddon:
                     site=site,
                     reason=reason,
                     size=raw_len,
+                    file_name=u_name,
+                    mime=u_mime,
                 )
                 return
             await self._apply_fail_policy(
@@ -1046,7 +1081,7 @@ class PromptInjectionAddon:
         """Accept an unscannable/oversized upload and record its fault for prompt enforcement."""
         req_id = request_id or new_request_id()
         resolved_name = file_name or flow.request.headers.get("x-file-name") or "upload.bin"
-        resolved_mime = mime or flow.request.headers.get("content-type") or "application/octet-stream"
+        resolved_mime = clean_mime_type(mime or flow.request.headers.get("content-type"))
         fault = FileFault(
             file_name=resolved_name,
             mime=resolved_mime,
@@ -1186,10 +1221,18 @@ class PromptInjectionAddon:
         fault: FileFault | None = None
         try:
             resp = await self.gateway.scan_file(item.scan_request, item.raw_bytes or b"")
+            flow.metadata["pi_last_scan"] = {
+                "request_id": resp.request_id,
+                "verdict": resp.verdict,
+                "reason": resp.reason,
+                "action": resp.action,
+            }
             await self._flush_spool_if_needed()
             if resp.action not in ("forward", "warn_forward"):
                 fault = FileFault.from_scan_response(item, resp, file_id=presigned_file_id)
         except GatewayNotReadyError as exc:
+            reason = f"unscanned: gateway_not_ready ({exc})"
+            flow.metadata["pi_scan_error"] = reason
             return await self._upload_gateway_failure(
                 flow=flow,
                 adapter=adapter,
@@ -1197,10 +1240,12 @@ class PromptInjectionAddon:
                 client_ip=client_ip,
                 host=host,
                 site=site,
-                reason=f"unscanned: gateway_not_ready ({exc})",
+                reason=reason,
                 presigned_file_id=presigned_file_id,
             )
         except GatewayUnreachableError as exc:
+            reason = f"unscanned: gateway_unreachable ({exc})"
+            flow.metadata["pi_scan_error"] = reason
             return await self._upload_gateway_failure(
                 flow=flow,
                 adapter=adapter,
@@ -1208,10 +1253,12 @@ class PromptInjectionAddon:
                 client_ip=client_ip,
                 host=host,
                 site=site,
-                reason=f"unscanned: gateway_unreachable ({exc})",
+                reason=reason,
                 presigned_file_id=presigned_file_id,
             )
         except GatewayError as exc:
+            reason = f"unscanned: gateway_error ({exc})"
+            flow.metadata["pi_scan_error"] = reason
             return await self._upload_gateway_failure(
                 flow=flow,
                 adapter=adapter,
@@ -1219,7 +1266,7 @@ class PromptInjectionAddon:
                 client_ip=client_ip,
                 host=host,
                 site=site,
-                reason=f"unscanned: gateway_error ({exc})",
+                reason=reason,
                 presigned_file_id=presigned_file_id,
             )
 
@@ -1228,6 +1275,7 @@ class PromptInjectionAddon:
                 self.state.record_hash_fault(sha256, fault)
             if presigned_file_id:
                 self.state.record_file_fault(presigned_file_id, fault)
+            self.state.record_unlinked_name_fault(client_ip, site, fault)
 
         return PendingUpload(
             request_id=req_id,
@@ -1282,6 +1330,12 @@ class PromptInjectionAddon:
     ) -> ScanResponse | None:
         try:
             resp = await self.gateway.scan_prompt(item.scan_request)
+            flow.metadata["pi_last_scan"] = {
+                "request_id": resp.request_id,
+                "verdict": resp.verdict,
+                "reason": resp.reason,
+                "action": resp.action,
+            }
             await self._flush_spool_if_needed()
             return resp
         except GatewayNotReadyError as exc:
@@ -1290,6 +1344,8 @@ class PromptInjectionAddon:
             reason = f"unscanned: gateway_unreachable ({exc})"
         except GatewayError as exc:
             reason = f"unscanned: gateway_error ({exc})"
+
+        flow.metadata["pi_scan_error"] = reason
 
         enforce_faults = [pair for pair in file_faults if pair[1].mode == "ENFORCE"]
         if enforce_faults:
@@ -1404,8 +1460,20 @@ class PromptInjectionAddon:
                 return False
             return True
 
+        effective_faults = list(file_faults)
+        if not effective_faults and (
+            "uncleared_file" in resp.tier0.rules
+            or (resp.reason or "").startswith(("referenced file ", "prompt references uncleared file "))
+        ):
+            unlinked = self.state.get_unlinked_faults_for_client(client_ip, site)
+            if unlinked:
+                fids = (item.scan_request.prompt.file_ids if item.scan_request.prompt else None) or []
+                for idx, fault in enumerate(unlinked):
+                    fid = fids[idx] if idx < len(fids) else (fault.file_id or fault.file_name)
+                    effective_faults.append((fid, fault))
+
         directive = build_prompt_fault_directive(
-            file_faults=file_faults,
+            file_faults=effective_faults,
             prompt_resp=resp,
             model=item.model,
             conversation_id=item.conversation_id,

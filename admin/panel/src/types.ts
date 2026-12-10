@@ -267,3 +267,53 @@ export interface AdminSession {
   email: string;
   role: string;
 }
+
+export type DpdpMaskMode = "MASK" | "TOKENIZE";
+
+export type DpdpOutcome =
+  | "HELD_PENDING_CONSENT"
+  | "MASKED_AND_SENT"
+  | "MASKED_BLOCKED_BY_PI"
+  | "CANCELLED"
+  | "SUPERSEDED"
+  | "CLEAN_ALLOWED"
+  | "CLEAN_BLOCKED_BY_PI"
+  | "PASSTHROUGH_DISABLED"
+  | "ERROR";
+
+export interface DpdpFinding {
+  entity_type: string;
+  masked_preview: string;
+  start?: number;
+  end?: number;
+  confidence?: number;
+  source?: string;
+  line?: number | null;
+  location?: string | null;
+}
+
+export interface DpdpEventRow {
+  id?: number;
+  request_id: string;
+  ts: string;
+  client_ip: string;
+  user: string | null;
+  host: string;
+  site: string;
+  kind: "prompt" | "file";
+  file_name: string | null;
+  entity_counts: Record<string, number>;
+  findings?: DpdpFinding[];
+  masked_text: string | null;
+  synthetic_text?: string | null;
+  reason?: string;
+  outcome: DpdpOutcome;
+  mask_mode: DpdpMaskMode;
+  stage?: string;
+  parent_request_id?: string | null;
+  pi_request_id?: string | null;
+  pi_verdict?: string | null;
+  pi_reason?: string | null;
+  latency_ms?: number | null;
+  created_at?: string;
+}

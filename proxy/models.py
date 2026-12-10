@@ -37,6 +37,14 @@ def new_request_id() -> str:
     return uuid4().hex
 
 
+def clean_mime_type(mime_type: str | None) -> str:
+    """Normalize a Content-Type or MIME string by stripping parameters and lowercasing."""
+    if not mime_type:
+        return "application/octet-stream"
+    base = mime_type.split(";", 1)[0].strip().lower()
+    return base or "application/octet-stream"
+
+
 def format_flagged_reply(reason: str) -> str:
     """Format the fixed synthetic reply text for a flagged/blocked request."""
     clean_reason = reason.strip() or "policy violation"
@@ -356,7 +364,7 @@ class FileFault(BaseModel):
         fid = file_id_override or self.file_id
         id_part = f"id: {fid}, " if fid else ""
         sha_part = f", sha256: {self.sha256[:12]}.." if self.sha256 else ""
-        return f"File `{self.file_name}` ({id_part}{_format_size(self.size)}, {self.mime}{sha_part})"
+        return f"Uploaded file ({id_part}{_format_size(self.size)}, {clean_mime_type(self.mime)}{sha_part})"
 
     def to_findings(self, file_id_override: str | None = None) -> list[dict[str, Any]]:
         source = self._source_label(file_id_override)

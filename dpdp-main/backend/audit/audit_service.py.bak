@@ -1,0 +1,82 @@
+"""High-level SQLite audit service compatible with OutboundAuditStore."""
+
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import List, Optional, Union
+import uuid
+
+from audit.audit_repository import AuditRecord, AuditRepository
+from audit.database import init_db
+from llm.llm_service import OutboundPayloadRecord
+
+
+class AuditService:
+    """Persists sanitized outbound LLM and reinsertion audit metadata to SQLite."""
+
+    def __init__(self, db_path: Optional[Union[str, Path]] = None) -> None:
+        self.db_path = init_db(db_path)
+        self._repo = AuditRepository(self.db_path)
+
+    def save(self, record: OutboundPayloadRecord) -> None:
+        """Persist an OutboundPayloadRecord while preserving existing LLMService contract."""
+        ts_str = (
+            record.timestamp.astimezone(timezone.utc).isoformat()
+            if isinstance(record.timestamp, datetime)
+            else str(record.timestamp)
+        )
+        db_record = AuditRecord(
+            audit_id=str(uuid.uuid4()),
+            request_id=record.request_id,
+            timestamp=ts_str,
+            provider=record.provider,
+            model=record.model,
+            sanitized_prompt=record.sanitized_prompt,
+            llm_status=record.llm_status,
+            reinsertion_status="pending",
+            restored_entity_count=0,
+            privacy_status="sanitized",
+            processing_latency_ms=0.0,
+        )
+        self._repo.upsert(db_record)
+
+    def get(self, request_id: str) -> Optional[OutboundPayloadRecord]:
+        """Retrieve an OutboundPayloadRecord by request_id (OutboundAuditStore compatible)."""
+        row = self._repo.get_by_request_id(request_id)
+        if row is None:
+            return None
+        return OutboundPayloadRecord(
+            request_id=row.request_id,
+            model=row.model,
+            sanitized_prompt=row.sanitized_prompt,
+            timestamp=datetime.fromisoformat(row.timestamp),
+            tokenization_status="completed",
+            llm_status=row.llm_status,
+            provider=row.provider,
+        )
+
+    def get_audit_record(self, request_id: str) -> Optional[AuditRecord]:
+        """Retrieve the full 11-field SQLite AuditRecord by request_id."""
+        return self._repo.get_by_request_id(request_id)
+
+    def update_reinsertion(
+        self,
+        request_id: str,
+        reinsertion_status: str,
+        restored_entity_count: int,
+        processing_latency_ms: float,
+    ) -> bool:
+        """Update reinsertion status, restored count, and total latency."""
+        return self._repo.update_reinsertion(
+            request_id=request_id,
+            reinsertion_status=reinsertion_status,
+            restored_entity_count=restored_entity_count,
+            processing_latency_ms=round(float(processing_latency_ms), 2),
+        )
+
+    def list_logs(self, limit: int = 50, offset: int = 0) -> List[AuditRecord]:
+        """Return paginated sanitized audit records ordered newest-first."""
+        return self._repo.list_recent(limit=limit, offset=offset)
+
+    def count(self) -> int:
+        """Return total number of persisted audit records."""
+        return self._repo.count()

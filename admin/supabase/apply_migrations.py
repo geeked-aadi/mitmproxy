@@ -27,6 +27,10 @@ MIGRATION_FILES = (
     "0004_sync.sql",
     "0005_credit_compensation.sql",
     "0006_server_edition.sql",
+    "0007_connection_and_devices.sql",
+    "0008_lan_proxy_paths.sql",
+    "0009_dpdp_settings.sql",
+    "0010_dpdp_structured_logs.sql",
 )
 
 

@@ -3,19 +3,24 @@ setlocal
 cd /d "%~dp0"
 set "SELF=%~f0"
 
-echo [1/5] Cleaning up leftover processes on ports 8787, 8080, 5173...
+echo [1/5] Cleaning up leftover processes on ports 8787, 8788, 8080, 5173...
 set "SVC_MODE=cleanup"
 call :runps
 
-echo [2/5] Starting FastAPI Gateway (port 8787)...
+echo [2/5] Starting FastAPI Gateway (port 8787) and DPDP Gateway (port 8788)...
 start "FastAPI Gateway" powershell.exe -NoExit -ExecutionPolicy Bypass -Command "$Host.UI.RawUI.WindowTitle='FastAPI Gateway'; $env:GATEWAY_MODE='ENFORCE'; $env:PROMPT_FLAG_MODE='block'; $env:FILE_FLAG_MODE='block'; $env:SHORT_INPUT_MAX_TOKENS='0'; $env:DEBERTA_ONNX_DIR='models/deberta-v3-base-prompt-injection-v2/onnx'; py -3.14 -m gateway.serve"
+if exist ".venv-dpdp\Scripts\python.exe" (
+    start "DPDP Gateway" powershell.exe -NoExit -ExecutionPolicy Bypass -Command "$Host.UI.RawUI.WindowTitle='DPDP Gateway'; .\.venv-dpdp\Scripts\python.exe -m dpdp_gateway.serve"
+) else (
+    start "DPDP Gateway" powershell.exe -NoExit -ExecutionPolicy Bypass -Command "$Host.UI.RawUI.WindowTitle='DPDP Gateway'; py -3.14 -m dpdp_gateway.serve"
+)
 
-echo [3/5] Waiting for gateway GET /ready (up to 90s)...
+echo [3/5] Waiting for gateways GET /ready (up to 90s)...
 set "SVC_MODE=wait"
 call :runps
 
 echo [4/5] Starting remaining services...
-start "mitmdump Proxy" powershell.exe -NoExit -ExecutionPolicy Bypass -Command "$Host.UI.RawUI.WindowTitle='mitmdump Proxy'; py -3.14 -m proxy.runner"
+start "mitmdump Proxy" powershell.exe -NoExit -ExecutionPolicy Bypass -Command "$Host.UI.RawUI.WindowTitle='mitmdump Proxy'; py -3.14 -m dpdp_proxy.runner"
 start "Supervisor Service" powershell.exe -NoExit -ExecutionPolicy Bypass -Command "$Host.UI.RawUI.WindowTitle='Supervisor Service'; py -3.14 -m supervisor.service"
 start "Admin Panel" powershell.exe -NoExit -ExecutionPolicy Bypass -Command "$Host.UI.RawUI.WindowTitle='Admin Panel'; Set-Location -LiteralPath '.\admin\panel'; npm run dev"
 
@@ -40,26 +45,38 @@ switch ($env:SVC_MODE) {
 
     'cleanup' {
         Get-NetTCPConnection -State Listen |
-            Where-Object { $_.LocalPort -in 8787, 8080, 5173 } |
+            Where-Object { $_.LocalPort -in 8787, 8788, 8080, 5173 } |
             ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }
         Get-CimInstance Win32_Process |
-            Where-Object { $_.CommandLine -match 'gateway\.serve|proxy\.runner|supervisor\.service' } |
+            Where-Object { $_.CommandLine -match 'gateway\.serve|dpdp_gateway\.serve|proxy\.runner|dpdp_proxy\.runner|supervisor\.service' } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
         Start-Sleep -Seconds 1
     }
 
     'wait' {
         $deadline = (Get-Date).AddSeconds(90)
-        $ok = $false
+        $piOk = $false
+        $dpdpOk = $false
         while ((Get-Date) -lt $deadline) {
-            try {
-                $r = Invoke-WebRequest 'http://127.0.0.1:8787/ready' -UseBasicParsing -TimeoutSec 2
-                if ($r.StatusCode -eq 200) { $ok = $true; break }
-            } catch {}
+            if (-not $piOk) {
+                try {
+                    $r = Invoke-WebRequest 'http://127.0.0.1:8787/ready' -UseBasicParsing -TimeoutSec 2
+                    if ($r.StatusCode -eq 200) { $piOk = $true }
+                } catch {}
+            }
+            if (-not $dpdpOk) {
+                try {
+                    $r2 = Invoke-WebRequest 'http://127.0.0.1:8788/ready' -UseBasicParsing -TimeoutSec 2
+                    if ($r2.StatusCode -eq 200) { $dpdpOk = $true }
+                } catch {}
+            }
+            if ($piOk -and $dpdpOk) { break }
             Start-Sleep -Milliseconds 500
         }
-        if ($ok) { Write-Host '      Gateway is ready.' }
-        else     { Write-Host '      Gateway not ready after 90s - continuing anyway.' }
+        if ($piOk)   { Write-Host '      FastAPI Gateway is ready.' }
+        else         { Write-Host '      FastAPI Gateway not ready after 90s - continuing anyway.' }
+        if ($dpdpOk) { Write-Host '      DPDP Gateway is ready.' }
+        else         { Write-Host '      DPDP Gateway not ready after 90s - continuing anyway.' }
     }
 
     'tile' {

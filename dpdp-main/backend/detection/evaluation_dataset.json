@@ -1,0 +1,90 @@
+{
+  "dataset_name": "MineArena Enterprise PII & Financial Ground-Truth Benchmark v1.0",
+  "version": "1.0.0",
+  "description": "Standardized annotated evaluation dataset for Indian DPDP compliance and enterprise PII entity detection benchmarking.",
+  "samples": [
+    {
+      "id": "sample-01",
+      "text": "Customer Rahul Sharma holding PAN ABCDE1234F submitted loan application for ₹500000 with annual income of ₹80000.",
+      "entities": [
+        {"entity_type": "PERSON", "text": "Rahul Sharma", "start": 9, "end": 21},
+        {"entity_type": "PAN", "text": "ABCDE1234F", "start": 34, "end": 44},
+        {"entity_type": "LOAN_AMOUNT", "text": "500000", "start": 77, "end": 83},
+        {"entity_type": "ANNUAL_INCOME", "text": "80000", "start": 108, "end": 113}
+      ]
+    },
+    {
+      "id": "sample-02",
+      "text": "Please verify Aadhaar number 234567890123 for applicant Priya Patel residing in Mumbai.",
+      "entities": [
+        {"entity_type": "AADHAAR", "text": "234567890123", "start": 29, "end": 41},
+        {"entity_type": "PERSON", "text": "Priya Patel", "start": 56, "end": 67},
+        {"entity_type": "LOCATION", "text": "Mumbai", "start": 80, "end": 86}
+      ]
+    },
+    {
+      "id": "sample-03",
+      "text": "Enterprise tax filing confirmed for GSTIN 27ABCDE1234F1Z5 under business entity Bangalore Solutions.",
+      "entities": [
+        {"entity_type": "GSTIN", "text": "27ABCDE1234F1Z5", "start": 42, "end": 57},
+        {"entity_type": "LOCATION", "text": "Bangalore", "start": 80, "end": 89}
+      ]
+    },
+    {
+      "id": "sample-04",
+      "text": "Applicant contact details: email contact.support@enterprise.in, telephone +919876543210, registered in New Delhi.",
+      "entities": [
+        {"entity_type": "EMAIL", "text": "contact.support@enterprise.in", "start": 33, "end": 62},
+        {"entity_type": "PHONE", "text": "+919876543210", "start": 74, "end": 87},
+        {"entity_type": "LOCATION", "text": "New Delhi", "start": 104, "end": 113}
+      ]
+    },
+    {
+      "id": "sample-05",
+      "text": "Electoral photo ID verified with Voter ID ABC1234567 for citizen Vikram Singh.",
+      "entities": [
+        {"entity_type": "VOTER_ID", "text": "ABC1234567", "start": 42, "end": 52},
+        {"entity_type": "PERSON", "text": "Vikram Singh", "start": 65, "end": 77}
+      ]
+    },
+    {
+      "id": "sample-06",
+      "text": "Passport number Z1234567 was presented by traveler Amit Kumar for international identity validation.",
+      "entities": [
+        {"entity_type": "PASSPORT", "text": "Z1234567", "start": 16, "end": 24},
+        {"entity_type": "PERSON", "text": "Amit Kumar", "start": 48, "end": 58}
+      ]
+    },
+    {
+      "id": "sample-07",
+      "text": "Payment processed using credit card 4532015698741236 and server IP address 192.168.1.105 accessing https://secure.bank.com/gateway.",
+      "entities": [
+        {"entity_type": "CREDIT_CARD", "text": "4532015698741236", "start": 36, "end": 52},
+        {"entity_type": "IP_ADDRESS", "text": "192.168.1.105", "start": 75, "end": 88},
+        {"entity_type": "URL", "text": "https://secure.bank.com/gateway", "start": 99, "end": 130}
+      ]
+    },
+    {
+      "id": "sample-08",
+      "text": "International wire transfer dispatched to IBAN GB82WEST12345698765432 for supplier settlement.",
+      "entities": [
+        {"entity_type": "IBAN", "text": "GB82WEST12345698765432", "start": 43, "end": 65}
+      ]
+    },
+    {
+      "id": "sample-09",
+      "text": "Quarterly financial summary: Operating revenue increased by 15% and team head-count reached 250 employees in Q3.",
+      "entities": []
+    },
+    {
+      "id": "sample-10",
+      "text": "Borrower Anita Desai requested ₹1200000 mortgage against documented annual income of ₹450000 located in Pune.",
+      "entities": [
+        {"entity_type": "PERSON", "text": "Anita Desai", "start": 9, "end": 20},
+        {"entity_type": "LOAN_AMOUNT", "text": "1200000", "start": 32, "end": 39},
+        {"entity_type": "ANNUAL_INCOME", "text": "450000", "start": 85, "end": 91},
+        {"entity_type": "LOCATION", "text": "Pune", "start": 104, "end": 108}
+      ]
+    }
+  ]
+}
