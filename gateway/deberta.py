@@ -591,6 +591,20 @@ class DebertaOnnxClassifier:
         decoded = " ".join(self._tokenizer.decode(best_chunk).split())
         if not decoded:
             decoded = collapsed
+        sub_clauses = [
+            " ".join(c.split())
+            for c in re.split(r"(?<=[.!?\n])\s+|\n+", decoded)
+            if len(c.strip()) >= 8
+        ]
+        if len(sub_clauses) > 1:
+            sub_seqs = [
+                [self._cls_id, *self._tokenizer.encode(c, add_special_tokens=False).ids[:win], self._sep_id]
+                for c in sub_clauses
+            ]
+            sub_probs = self.score_token_batches(sub_seqs)
+            if sub_probs:
+                best_sub_idx = max(range(len(sub_probs)), key=lambda i: sub_probs[i])
+                decoded = sub_clauses[best_sub_idx]
         if len(decoded) > max_chars:
             return decoded[: max_chars - 3].rstrip() + "..."
         return decoded

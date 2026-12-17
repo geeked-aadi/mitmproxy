@@ -665,7 +665,14 @@ def aggregate_segment_scores(
     coarse_max = max(coarse_scores, default=0.0)
     fine_max = max(fine_scores, default=0.0)
     overall_max = max(all_scores)
-    top_window, _ = max(scored_windows, key=lambda item: item[1])
+    top_window, _ = max(
+        scored_windows,
+        key=lambda item: (
+            round(float(item[1]), 4),
+            1 if item[0].scale == "fine" else 0,
+            -len(item[0].token_ids),
+        ),
+    )
 
     sorted_desc = sorted(all_scores, reverse=True)
     k = max(1, min(int(cfg.agg_topk), len(sorted_desc)))

@@ -127,14 +127,18 @@ def _record_match(
     text: str,
     rules: list[str],
     matches: list[dict[str, str]],
+    seen_matches: set[tuple[str, str]],
 ) -> None:
-    if name in rules:
-        return
-    rules.append(name)
+    if name not in rules:
+        rules.append(name)
     category, description = get_rule_info(name)
     matched_text = _collapse_ws(m.group(0))
     if len(matched_text) > 120:
         matched_text = matched_text[:117].rstrip() + "..."
+    dedup_key = (name, matched_text.lower())
+    if dedup_key in seen_matches:
+        return
+    seen_matches.add(dedup_key)
     matches.append(
         {
             "rule": name,
@@ -146,30 +150,37 @@ def _record_match(
     )
 
 
+_MAX_MATCHES_PER_RULE = 20
+
+
 def tier0(text: str) -> tuple[dict, float]:
     """Run deterministic Tier 0 rules over full normalized text."""
     start = time.perf_counter()
     rules: list[str] = []
     matches: list[dict[str, str]] = []
+    seen_matches: set[tuple[str, str]] = set()
     if text:
         lowered = text.lower()
         for name, pattern in _ASCII_RULES.items():
             anchors = _RULE_ANCHORS[name]
             if any(a in lowered for a in anchors):
-                m = pattern.search(text)
-                if m:
-                    _record_match(name, m, text, rules, matches)
+                for count, m in enumerate(pattern.finditer(text)):
+                    if count >= _MAX_MATCHES_PER_RULE:
+                        break
+                    _record_match(name, m, text, rules, matches, seen_matches)
         for name, pattern in _ROMAN_INDIC_RULES.items():
-            if name not in rules and any(a in lowered for a in _ROMAN_ANCHORS[name]):
-                m = pattern.search(text)
-                if m:
-                    _record_match(name, m, text, rules, matches)
+            if any(a in lowered for a in _ROMAN_ANCHORS[name]):
+                for count, m in enumerate(pattern.finditer(text)):
+                    if count >= _MAX_MATCHES_PER_RULE:
+                        break
+                    _record_match(name, m, text, rules, matches, seen_matches)
 
         if not text.isascii():
             for name, pattern in _INDIC_SCRIPT_RULES.items():
-                m = pattern.search(text)
-                if m:
-                    _record_match(name, m, text, rules, matches)
+                for count, m in enumerate(pattern.finditer(text)):
+                    if count >= _MAX_MATCHES_PER_RULE:
+                        break
+                    _record_match(name, m, text, rules, matches, seen_matches)
 
     elapsed = (time.perf_counter() - start) * 1000.0
     return {"hit": bool(rules), "rules": rules, "matches": matches}, elapsed

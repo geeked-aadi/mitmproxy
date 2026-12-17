@@ -167,7 +167,8 @@ class DetectionEngine:
         t0_res, _ = tier0(normalized)
         if t0_res.get("hit") and segments:
             seg_matches: list[dict[str, Any]] = []
-            seen_rules: set[str] = set()
+            seen_seg_keys: set[tuple[str, str, str]] = set()
+            seen_global_keys: set[tuple[str, str]] = set()
             first_seg: str | None = None
             for seg_name, seg_val in segments.items():
                 seg_norm = normalize_with_offsets(
@@ -182,19 +183,25 @@ class DetectionEngine:
                     first_seg = seg_name
                 for m in seg_t0.get("matches") or []:
                     rule_name = str(m.get("rule") or "")
-                    if rule_name in seen_rules:
+                    matched_low = str(m.get("matched_text") or "").strip().lower()
+                    seg_key = (rule_name, matched_low, seg_name)
+                    if seg_key in seen_seg_keys:
                         continue
-                    seen_rules.add(rule_name)
+                    seen_seg_keys.add(seg_key)
+                    seen_global_keys.add((rule_name, matched_low))
                     enriched = dict(m)
                     enriched["location"] = seg_name
                     seg_matches.append(enriched)
-            if first_seg is not None:
+            if first_seg is not None and top_seg is None:
                 top_seg = first_seg
-            elif t1_score <= 0.0:
+            elif first_seg is None and t1_score <= 0.0:
                 top_seg = None
             if seg_matches:
                 for m in t0_res.get("matches") or []:
-                    if str(m.get("rule") or "") not in seen_rules:
+                    rule_name = str(m.get("rule") or "")
+                    matched_low = str(m.get("matched_text") or "").strip().lower()
+                    if (rule_name, matched_low) not in seen_global_keys:
+                        seen_global_keys.add((rule_name, matched_low))
                         enriched = dict(m)
                         enriched["location"] = top_seg or ""
                         seg_matches.append(enriched)
@@ -204,6 +211,47 @@ class DetectionEngine:
                 if not m.get("location"):
                     m["location"] = top_seg or ""
         return t0_res, top_seg
+
+    def _collect_top_tier2_passage(
+        self,
+        *,
+        per_agg: Mapping[str, SegmentAggregation],
+        top_seg: str | None,
+        fallback_text: str,
+        max_windows: int = 3,
+    ) -> str:
+        """Collect decoded text from the highest-scoring localized windows across the whole document."""
+        tok = self.classifier.tokenizer
+        if tok is None or not per_agg:
+            return fallback_text
+
+        candidates: list[tuple[float, int, int, TokenWindow]] = []
+        min_sc = float(self.cfg.detection.tier2_min_score)
+        for seg_name, agg in per_agg.items():
+            if agg.window_scores:
+                for w, sc in agg.window_scores:
+                    if sc >= min_sc or seg_name == top_seg:
+                        candidates.append((round(float(sc), 4), 1 if w.scale == "fine" else 0, -len(w.token_ids), w))
+            elif agg.top_window is not None and (agg.aggregated_score >= min_sc or seg_name == top_seg):
+                w = agg.top_window
+                candidates.append((round(float(agg.aggregated_score), 4), 1 if w.scale == "fine" else 0, -len(w.token_ids), w))
+
+        if not candidates:
+            return fallback_text
+
+        candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        passages: list[str] = []
+        seen_texts: set[str] = set()
+        for _, _, _, w in candidates:
+            decoded = _decode_window_text(tok, w)
+            if not decoded or decoded in seen_texts:
+                continue
+            seen_texts.add(decoded)
+            passages.append(decoded)
+            if len(passages) >= max_windows:
+                break
+
+        return "\n".join(passages) if passages else fallback_text
 
     async def _score_windows_with_inference(
         self,
@@ -421,7 +469,7 @@ class DetectionEngine:
         )
         if cached_history_max > t1_score:
             t1_score = max(t1_score, cached_history_max)
-        if top_t0_seg is not None:
+        if top_seg is None and top_t0_seg is not None:
             top_seg = top_t0_seg
 
         # Update per-message history cache for history items that were scanned.
@@ -480,11 +528,12 @@ class DetectionEngine:
             min_score=self.cfg.detection.tier2_min_score,
         ):
             tier2_ran = True
-            passage = ""
-            if top_agg and top_agg.top_window is not None:
-                passage = _decode_window_text(self.classifier.tokenizer, top_agg.top_window)
-            if not passage:
-                passage = (scoring_segments.get(top_seg or "") if top_seg else None) or sanitize_dpdp_placeholders_for_scoring(normalized or prompt_text)
+            fallback_passage = (scoring_segments.get(top_seg or "") if top_seg else None) or sanitize_dpdp_placeholders_for_scoring(normalized or prompt_text)
+            passage = self._collect_top_tier2_passage(
+                per_agg=per_agg,
+                top_seg=top_seg,
+                fallback_text=fallback_passage,
+            )
             try:
                 t2_confirm = await self.tier2.confirm_with_inference(
                     passage=passage,
@@ -504,7 +553,11 @@ class DetectionEngine:
             flagged_excerpt = t2_confirm.span_text[:200]
         elif mismatch or max(float(t1_score), float(t2_score or 0.0)) >= 0.4:
             if top_agg and top_agg.top_window is not None:
-                flagged_excerpt = _decode_window_text(self.classifier.tokenizer, top_agg.top_window)[:200]
+                win_text = _decode_window_text(self.classifier.tokenizer, top_agg.top_window)
+                if len(win_text) > 200:
+                    flagged_excerpt = self.classifier.extract_flagged_excerpt(win_text) or win_text[:200]
+                else:
+                    flagged_excerpt = win_text
             if not flagged_excerpt:
                 flagged_excerpt = self.classifier.extract_flagged_excerpt(normalized or combined_text)
 
@@ -633,7 +686,7 @@ class DetectionEngine:
                 segments["visible"] = normalized
 
             lang_tags = detect_segment_languages(segments)
-            t0_res, top_seg = self._run_tier0_over_segments(
+            t0_res, top_t0_seg = self._run_tier0_over_segments(
                 normalized=normalized,
                 segments=segments,
                 top_seg=None,
@@ -645,8 +698,7 @@ class DetectionEngine:
                 priority=1,
             )
             t1_score = None if degraded else t1_val
-            if top_seg is None:
-                top_seg = seg_top
+            top_seg = seg_top if seg_top is not None else top_t0_seg
 
             top_agg = per_agg.get(top_seg or "") if top_seg else None
             scale_disagree = bool(top_agg and top_agg.scale_disagreement)
@@ -659,11 +711,12 @@ class DetectionEngine:
                 min_score=self.cfg.detection.tier2_min_score,
             ):
                 tier2_ran = True
-                passage = ""
-                if top_agg and top_agg.top_window is not None:
-                    passage = _decode_window_text(self.classifier.tokenizer, top_agg.top_window)
-                if not passage:
-                    passage = (scoring_segments.get(top_seg or "") if top_seg else None) or sanitize_dpdp_placeholders_for_scoring(normalized or extracted.text)
+                fallback_passage = (scoring_segments.get(top_seg or "") if top_seg else None) or sanitize_dpdp_placeholders_for_scoring(normalized or extracted.text)
+                passage = self._collect_top_tier2_passage(
+                    per_agg=per_agg,
+                    top_seg=top_seg,
+                    fallback_text=fallback_passage,
+                )
                 try:
                     t2_confirm = await self.tier2.confirm_with_inference(
                         passage=passage,
@@ -682,7 +735,11 @@ class DetectionEngine:
                 flagged_excerpt = t2_confirm.span_text[:200]
             elif mismatch or max(float(t1_score or 0.0), float(t2_score or 0.0)) >= 0.4:
                 if top_agg and top_agg.top_window is not None:
-                    flagged_excerpt = _decode_window_text(self.classifier.tokenizer, top_agg.top_window)[:200]
+                    win_text = _decode_window_text(self.classifier.tokenizer, top_agg.top_window)
+                    if len(win_text) > 200:
+                        flagged_excerpt = self.classifier.extract_flagged_excerpt(win_text) or win_text[:200]
+                    else:
+                        flagged_excerpt = win_text
                 if not flagged_excerpt:
                     flagged_excerpt = self.classifier.extract_flagged_excerpt(normalized or extracted.text)
 

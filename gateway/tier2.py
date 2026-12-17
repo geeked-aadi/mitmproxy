@@ -218,7 +218,21 @@ def _split_drilldown_candidates(passage: str) -> list[str]:
             mid = len(words) // 2
             return [cleaned, " ".join(words[:mid]), " ".join(words[mid:])]
         return [cleaned]
-    return clauses[:16]
+    return clauses[:128]
+
+
+def _pick_best_candidate_idx(candidates: Sequence[str], cand_scores: Sequence[float]) -> int:
+    """Return index of the highest-scoring candidate, preferring cue-bearing concise spans on ties."""
+    if not candidates or not cand_scores:
+        return 0
+    return max(
+        range(len(cand_scores)),
+        key=lambda i: (
+            round(float(cand_scores[i]), 4),
+            1 if has_semantic_injection_cues(candidates[i]) else 0,
+            -len(candidates[i]),
+        ),
+    )
 
 
 def _ablate_span(passage: str, span: str) -> str:
@@ -318,7 +332,7 @@ class Tier2Recheck:
         finer_score: float,
     ) -> Tier2Confirmation:
         if candidates and cand_scores:
-            best_idx = max(range(len(cand_scores)), key=lambda i: cand_scores[i])
+            best_idx = _pick_best_candidate_idx(candidates, cand_scores)
             span_text = candidates[best_idx]
             span_score = float(cand_scores[best_idx])
         else:
@@ -427,7 +441,7 @@ class Tier2Recheck:
         )
         candidates = _split_drilldown_candidates(cleaned)
         cand_scores = self._score_texts_sync(candidates) if candidates else []
-        best_idx = max(range(len(cand_scores)), key=lambda i: cand_scores[i]) if cand_scores else 0
+        best_idx = _pick_best_candidate_idx(candidates, cand_scores)
         span_text = candidates[best_idx] if candidates else cleaned
         ablated = _ablate_span(cleaned, span_text)
         variant_specs = build_stability_variants(span_text)
@@ -501,7 +515,7 @@ class Tier2Recheck:
         )
         finer = float(batch_1_scores[0])
         cand_scores = [float(x) for x in batch_1_scores[1:]] if candidates else []
-        best_idx = max(range(len(cand_scores)), key=lambda i: cand_scores[i]) if cand_scores else 0
+        best_idx = _pick_best_candidate_idx(candidates, cand_scores)
         span_text = candidates[best_idx] if candidates else cleaned
         ablated = _ablate_span(cleaned, span_text)
         variant_specs = build_stability_variants(span_text)

@@ -236,7 +236,20 @@ class PolicyEngine:
                             "score": 1.0,
                         }
                     )
-                primary = t0_matches[0]
+                def _match_rank(m: Mapping[str, Any]) -> tuple[int, int, int]:
+                    m_loc = str(m.get("location") or default_loc).replace("_", " ")
+                    m_txt = str(m.get("matched_text") or "").lower()
+                    m_exc = str(m.get("excerpt") or "").lower()
+                    excerpt_hit = 0
+                    if flagged_excerpt:
+                        fe_low = flagged_excerpt.lower()
+                        if m_txt and (m_txt in fe_low or fe_low in m_exc):
+                            excerpt_hit = 1
+                    seg_hit = 1 if (top_segment and m_loc == default_loc) else 0
+                    hidden_hit = 1 if any(h in m_loc for h in ("hidden", "metadata", "annotations", "comments")) else 0
+                    return (excerpt_hit, hidden_hit, seg_hit)
+
+                primary = max(t0_matches, key=_match_rank)
                 primary_cat = primary.get("category") or get_rule_info(str(primary.get("rule") or ""))[0]
                 primary_loc = str(primary.get("location") or default_loc).replace("_", " ")
                 primary_match = primary.get("matched_text") or primary.get("excerpt") or ""
