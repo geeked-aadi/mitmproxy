@@ -1,4 +1,4 @@
-git"""SHA-256 hash chain for the local audit log.
+"""SHA-256 hash chain for the local audit log.
 
 The audit log at ``data/audit/events.jsonl`` is the source of truth for every request.
 Each line is one JSON object (the request record from the frozen contract) with two
