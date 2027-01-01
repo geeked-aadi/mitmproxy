@@ -2,7 +2,7 @@
 
 A local, tiered application-layer firewall for LLM traffic (`chatgpt.com`, `claude.ai`, `gemini.google.com`, `deepseek.com`, `kimi.com`, and documented LLM APIs), enforced by a transparent/explicit `mitmproxy` edge proxy (`proxy/`), a FastAPI detection gateway (`gateway/`), and a Supabase + React control plane (`admin/`, `shared/`, `tools/`, `eval/`).
 
-> For step-by-step installation, virtual environments, model download, CA setup, and service startup instructions, see **[INSTALL.md](INSTALL.md)**.
+*.
 
 ---
 
