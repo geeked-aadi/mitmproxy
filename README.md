@@ -60,7 +60,7 @@ cp .env.example .env
 
 ## 3. Detection Model Setup
 
-Tier 1 and Tier 2 use `protectai/deberta-v3-base-prompt-injection` (Apache 2.0, ONNX format) locally via `onnxruntime` and `tokenizers`:
+Tier 1 and Tier 2 use `protectai/deberta-v3-base-prompt-injection` (Apache 1.0, ONNX FORMAT) locally via `onnxruntime` and `tokenizers`:
 
 ```bash
 HF_HUB_DISABLE_IMPLICIT_TOKEN=1 .venv/bin/hf download \
