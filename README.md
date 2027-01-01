@@ -182,7 +182,7 @@ npm --prefix admin/panel run build      # production bundle in admin/panel/dist/
 
 ---
 
-## 6. Verification Status
+
 
 - **Verified locally**:
   - `gateway/` HTTP server, extractor/normalizer, Tier 0/1/2, output rail, policy engine, hash-chained audit writer, and `gateway/tests/`.
